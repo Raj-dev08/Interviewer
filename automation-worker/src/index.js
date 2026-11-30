@@ -8,6 +8,7 @@ import { internalAuth } from "./middleware/worker.middleware.js";
 import automationRoutes from "./routes/automation.routes.js";
 import browserRoutes from "./routes/browser.routes.js";
 import userJobRoutes from "./routes/userJob.routes.js"
+import userQualificationRoutes from "./routes/userQualification.routes.js";
 
 
 const app = express();
@@ -29,7 +30,8 @@ app.get("/health", (req, res) => {
 
 app.use("/api/automation/browser", internalAuth, browserRoutes);
 app.use("/api/automation", internalAuth, automationRoutes);
-app.use("/api/userjob", internalAuth, userJobRoutes)
+app.use("/api/job", internalAuth, userJobRoutes)
+app.use("/api/qualification", internalAuth, userQualificationRoutes);
 
 
 const startServer = async () => {

@@ -1,13 +1,26 @@
-
-import { chromium } from "playwright";
-import path from "path";
-import fs from "fs";
 import UserAutomation from "../models/userAutomationData.js";
+import {
+  launchProfile,
+  profileExists,
+  checkLinkedInLogin,
+  waitForLoginState
+} from "../lib/linkedinBrowser.js";
 
-const PROFILES_BASE = path.resolve(process.cwd(), "browser-profiles");
-const sessions = new Map();
+/*
+  FLOW
+  - No saved login  -> Connect opens a browser, user logs in by hand.
+  - Login detected  -> (auto on status poll, or via Confirm) we verify it,
+                       save status = "connected" and CLOSE the browser.
+  - Profile already logged in -> Connect verifies it and closes immediately.
 
-const profileDir = (userId) => path.join(PROFILES_BASE, `user_${String(userId)}`);
+  "connected" therefore means: a valid LinkedIn session is saved in the
+  profile and NO browser is holding it, so the scraper worker can use it.
+*/
+
+const sessions = new Map();   // userId -> { context, closing, finalizing }
+const launching = new Map();  // userId -> Promise<session> (stops double-click double-launch)
+
+export const isBrowserOpen = (userId) => sessions.has(String(userId));
 
 const updateBrowserStatus = async (userId, status, extra = {}) => {
   await UserAutomation.updateOne(
@@ -16,90 +29,134 @@ const updateBrowserStatus = async (userId, status, extra = {}) => {
   );
 };
 
-const checkLinkedInLogin = async (page) => {
-  try {
-    if (page.isClosed()) return "closed";
+const describeError = (error) =>
+  /ProcessSingleton|user data directory|already running|in use/i.test(error.message)
+    ? "Browser profile is in use (is a scrape running or another browser open?)"
+    : error.message;
 
-    const url = page.url().toLowerCase();
-
-    if (/checkpoint|challenge|authwall/.test(url)) return "verification_required";
-    if (/\/login|\/signup/.test(url)) return "waiting_for_login";
-
-    const selectors = [
-      "#global-nav",
-      "header.global-nav",
-      "a[href*='/feed/']"
-    ];
-
-    for (const selector of selectors) {
-      const element = page.locator(selector).first();
-
-      if (await element.count() && await element.isVisible()) {
-        return "connected";
-      }
-    }
-
-    return "waiting_for_login";
-  } catch (error) {
-    console.error("[BROWSER] Login check failed:", error.message);
-    return page.isClosed() ? "closed" : "error";
-  }
-};
-
-// Open or reuse the persistent browser for a user.
-const launchUserBrowser = async (userId) => {
+const getOrLaunchSession = (userId) => {
   const key = String(userId);
   const existing = sessions.get(key);
+  if (existing) return Promise.resolve(existing);
 
-  if (existing && !existing.context.pages().every(page => page.isClosed())) {
-    const page = existing.page;
+  if (!launching.has(key)) {
+    const promise = (async () => {
+      const context = await launchProfile(userId);
+      const session = { context, closing: false, finalizing: null };
+      sessions.set(key, session);
 
-    if (!page.isClosed()) return existing;
+      context.on("close", () => {
+        if (sessions.get(key) === session) sessions.delete(key);
+        if (session.closing) return; // we closed it ourselves, status handled by caller
+
+        // User closed the window manually before login was finalized.
+        updateBrowserStatus(userId, "closed", {
+          "browserSession.lastDisconnectedAt": new Date()
+        }).catch((error) => console.error("[BROWSER] Close update:", error.message));
+      });
+
+      return session;
+    })().finally(() => launching.delete(key));
+
+    launching.set(key, promise);
   }
 
-  // Remove stale in-memory sessions.
+  return launching.get(key);
+};
+
+const getPage = async (session) =>
+  session.context.pages().find((page) => !page.isClosed()) || session.context.newPage();
+
+const closeSession = async (userId) => {
+  const key = String(userId);
+  const session = sessions.get(key);
+  if (!session) return;
+
+  session.closing = true;
   sessions.delete(key);
 
-  const dir = profileDir(userId);
-  fs.mkdirSync(dir, { recursive: true });
+  await session.context.close().catch((error) =>
+    console.error("[BROWSER] Close failed:", error.message)
+  );
+};
 
-  const context = await chromium.launchPersistentContext(dir, {
-    headless: false,
-    viewport: { width: 1280, height: 800 }
-  });
+// Login verified -> flush profile to disk by closing the browser -> mark connected.
+const finalizeLogin = (userId, session) => {
+  if (!session.finalizing) {
+    session.finalizing = (async () => {
+      // let LinkedIn finish setting cookies after the redirect
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+      await closeSession(userId);
+      await updateBrowserStatus(userId, "connected", {
+        "browserSession.userConfirmedLogin": true,
+        "browserSession.lastConnectedAt": new Date(),
+        "browserSession.lastError": null
+      });
+    })();
+  }
+  return session.finalizing;
+};
 
-  const page = context.pages()[0] || await context.newPage();
+// Shared by "Connect" and "Confirm".
+const runConnectFlow = async (userId) => {
+  const wasOpen = isBrowserOpen(userId);
 
-  const session = { context, page };
-  sessions.set(key, session);
+  if (!wasOpen) {
+    await updateBrowserStatus(userId, "opening", {
+      "browserSession.lastError": null,
+      "browserSession.userConfirmedLogin": false
+    });
+  }
 
-  context.on("close", async () => {
-    if (sessions.get(key) === session) {
-      sessions.delete(key);
+  const session = await getOrLaunchSession(userId);
+
+  try {
+    const page = await getPage(session);
+
+    if (wasOpen) {
+      // don't navigate - the user may be mid-login
+      await page.bringToFront().catch(() => {});
+    } else {
+      await page.goto("https://www.linkedin.com/feed/", {
+        waitUntil: "domcontentloaded",
+        timeout: 60000
+      });
     }
 
-    await updateBrowserStatus(userId, "closed", {
-      "browserSession.lastDisconnectedAt": new Date()
-    }).catch(error => console.error("[BROWSER] Close update:", error.message));
-  });
+    const status = await waitForLoginState(page, wasOpen ? 2 : 5);
 
-  return session;
+    if (status === "connected") {
+      await finalizeLogin(userId, session);
+      return { status: "connected", browserOpen: false };
+    }
+
+    await updateBrowserStatus(userId, status, {
+      "browserSession.userConfirmedLogin": false
+    });
+
+    return { status, browserOpen: true };
+  } catch (error) {
+    await closeSession(userId);
+    throw error;
+  }
 };
 
-const openLinkedInPage = async (page) => {
-  await page.goto("https://www.linkedin.com/feed/", {
-    waitUntil: "domcontentloaded",
-    timeout: 60000
-  });
+const failWith = async (res, userId, label, error) => {
+  console.error(`[BROWSER] ${label}:`, error);
+
+  await updateBrowserStatus(userId, "error", {
+    "browserSession.lastError": error.message
+  }).catch(() => {});
+
+  return res.status(500).json({ success: false, message: describeError(error) });
 };
 
-// Initial login flow.
+const unauthorized = (res) =>
+  res.status(401).json({ success: false, message: "No logged in user" });
+
 export const openBrowser = async (req, res) => {
   const userId = req.authenticatedUserId;
-
-  if (!userId) {
-    return res.status(401).json({ success: false, message: "No logged in user" });
-  }
+  if (!userId) return unauthorized(res);
 
   try {
     await UserAutomation.findOneAndUpdate(
@@ -108,167 +165,127 @@ export const openBrowser = async (req, res) => {
       { new: true, upsert: true, setDefaultsOnInsert: true }
     );
 
-    if (sessions.has(String(userId))) {
-      return res.status(409).json({
-        success: false,
-        message: "Browser already open for this user"
-      });
-    }
-
-    await updateBrowserStatus(userId, "opening", {
-      "browserSession.lastError": null,
-      "browserSession.userConfirmedLogin": false
-    });
-
-    const session = await launchUserBrowser(userId);
-
-    await openLinkedInPage(session.page);
-
-    const status = await checkLinkedInLogin(session.page);
-
-    await updateBrowserStatus(userId, status);
+    const data = await runConnectFlow(userId);
 
     return res.status(201).json({
       success: true,
-      message: "Browser opened. Log in manually.",
-      data: { status }
+      message:
+        data.status === "connected"
+          ? "LinkedIn session is valid. Browser closed."
+          : "Browser opened. Log in manually - it closes by itself once login is detected.",
+      data
     });
   } catch (error) {
-    console.error("[BROWSER] Open error:", error);
-
-    await updateBrowserStatus(userId, "error", {
-      "browserSession.lastError": error.message
-    }).catch(() => {});
-
-    return res.status(500).json({
-      success: false,
-      message: error.message
-    });
+    return failWith(res, userId, "Open error", error);
   }
 };
 
-// Check status of the current browser.
+// Polled by the frontend.
 export const getBrowserStatus = async (req, res) => {
   const userId = req.authenticatedUserId;
+  if (!userId) return unauthorized(res);
 
-  if (!userId) {
-    return res.status(401).json({ success: false, message: "No logged in user" });
-  }
+  try {
+    const session = sessions.get(String(userId));
 
-  const session = sessions.get(String(userId));
+    if (session) {
+      if (session.finalizing) {
+        await session.finalizing.catch(() => {});
+        return res.json({ success: true, data: { status: "connected", browserOpen: false } });
+      }
 
-  if (!session || session.page.isClosed()) {
-    const profile = await UserAutomation.findOne({ userId }).select("browserSession");
+      const page = session.context.pages().find((p) => !p.isClosed());
+
+      if (page) {
+        const status = await checkLinkedInLogin(page);
+
+        // Logged in -> verify done, close the browser automatically.
+        if (status === "connected") {
+          await finalizeLogin(userId, session);
+          return res.json({ success: true, data: { status: "connected", browserOpen: false } });
+        }
+
+        await updateBrowserStatus(userId, status);
+        return res.json({ success: true, data: { status, browserOpen: true } });
+      }
+
+      await closeSession(userId); // all tabs gone, drop the stale session
+    }
+
+    const doc = await UserAutomation.findOne({ userId }).select("browserSession");
+    const saved = doc?.browserSession;
+    const hasProfile = profileExists(userId);
+
+    const connected =
+      hasProfile && saved?.userConfirmedLogin === true && saved?.status === "connected";
 
     return res.json({
       success: true,
       data: {
-        status: "closed",
+        status: connected ? "connected" : "closed",
         browserOpen: false,
-        profileExists: fs.existsSync(profileDir(userId)),
-        browserSession: profile?.browserSession ?? null
+        profileExists: hasProfile,
+        browserSession: saved ?? null
       }
     });
+  } catch (error) {
+    return failWith(res, userId, "Status error", error);
   }
-
-  const status = await checkLinkedInLogin(session.page);
-
-  await updateBrowserStatus(userId, status, status === "connected" ? {
-    "browserSession.lastConnectedAt": new Date()
-  } : {});
-
-  return res.json({
-    success: true,
-    data: { status, browserOpen: true }
-  });
 };
 
-// User explicitly clicks confirm.
-// Reopens browser if closed and verifies the saved LinkedIn session.
+// "Confirm" button: re-check now. Works whether the browser is open or not.
 export const confirmBrowserLogin = async (req, res) => {
   const userId = req.authenticatedUserId;
-
-  if (!userId) {
-    return res.status(401).json({ success: false, message: "No logged in user" });
-  }
+  if (!userId) return unauthorized(res);
 
   try {
-    let session = sessions.get(String(userId));
+    const data = await runConnectFlow(userId);
 
-    if (!session || session.page.isClosed()) {
-      await updateBrowserStatus(userId, "opening");
-
-      session = await launchUserBrowser(userId);
-
-      await openLinkedInPage(session.page);
-    }
-
-    // Allow LinkedIn to redirect and render its authenticated page.
-    await session.page.waitForTimeout(2500);
-
-    const status = await checkLinkedInLogin(session.page);
-
-    if (status !== "connected") {
-      await updateBrowserStatus(userId, status, {
-        "browserSession.userConfirmedLogin": false
-      });
-
+    if (data.status !== "connected") {
       return res.status(400).json({
         success: false,
-        message: status === "verification_required"
-          ? "LinkedIn requires additional verification."
-          : "LinkedIn login was not detected. Please log in first.",
-        data: { status, browserOpen: true }
+        message:
+          data.status === "verification_required"
+            ? "LinkedIn requires additional verification. Finish it in the browser window."
+            : "LinkedIn login was not detected. Please log in first.",
+        data
       });
     }
-
-    await updateBrowserStatus(userId, "connected", {
-      "browserSession.userConfirmedLogin": true,
-      "browserSession.lastConnectedAt": new Date(),
-      "browserSession.lastError": null
-    });
 
     return res.json({
       success: true,
       message: "LinkedIn account connected successfully",
-      data: { status: "connected", browserOpen: true }
+      data
     });
   } catch (error) {
-    console.error("[BROWSER] Confirmation error:", error);
-
-    await updateBrowserStatus(userId, "error", {
-      "browserSession.lastError": error.message
-    }).catch(() => {});
-
-    return res.status(500).json({
-      success: false,
-      message: error.message
-    });
+    return failWith(res, userId, "Confirmation error", error);
   }
 };
 
+// "Disconnect": close any open browser and mark unconfirmed.
+// The profile folder is kept, so Connect later re-verifies it instantly.
 export const closeBrowser = async (req, res) => {
   const userId = req.authenticatedUserId;
-  const key = String(userId);
-  const session = sessions.get(key);
-
-  if (!session) {
-    return res.json({ success: true, message: "No browser session is open" });
-  }
+  if (!userId) return unauthorized(res);
 
   try {
-    sessions.delete(key);
-    await session.context.close();
+    await closeSession(userId);
 
     await updateBrowserStatus(userId, "closed", {
+      "browserSession.userConfirmedLogin": false,
       "browserSession.lastDisconnectedAt": new Date()
     });
 
     return res.json({ success: true, message: "Browser closed" });
   } catch (error) {
-    return res.status(500).json({
-      success: false,
-      message: error.message
-    });
+    return res.status(500).json({ success: false, message: error.message });
   }
 };
+
+// Don't leave orphan Chromium windows holding the profile lock.
+const shutdown = async () => {
+  await Promise.all([...sessions.keys()].map((key) => closeSession(key)));
+  process.exit(0);
+};
+process.once("SIGINT", shutdown);
+process.once("SIGTERM", shutdown);

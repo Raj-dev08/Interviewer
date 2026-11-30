@@ -1,8 +1,9 @@
 import { Router } from "express";
-import { getUserJobs } from "../controllers/userJob.controller.js";
+import { getUserJobs, scrapeJobs } from "../controllers/userJob.controller.js";
 
 const router = Router();
 
-router.get("/",getUserJobs)
+router.get("/", getUserJobs)
+router.post("/scrape", scrapeJobs)
 
 export default router;

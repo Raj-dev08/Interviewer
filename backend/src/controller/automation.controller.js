@@ -77,6 +77,17 @@ export const confirmBrowserLogin = (req, res) =>
 export const closeBrowser = (req, res) =>
     proxyRequest(req, res, "POST", "/api/automation/browser/close");
 
-// User jobs
+//  jobs
 export const getUserJobs = (req, res) =>
-    proxyRequest(req, res, "GET", "/api/userjob");
+    proxyRequest(req, res, "GET", "/api/job/");
+
+export const scrapeJobs = (req, res) =>
+    proxyRequest(req, res, "POST", "/api/job/scrape");
+
+
+// User qualification
+export const getQualificationProfile = (req, res) =>
+    proxyRequest(req, res, "GET", "/api/qualification");
+
+export const updateQualificationProfile = (req, res) =>
+    proxyRequest(req, res, "PATCH", "/api/qualification", req.body);

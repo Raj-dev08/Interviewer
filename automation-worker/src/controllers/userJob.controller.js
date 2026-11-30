@@ -2,6 +2,14 @@
 import mongoose from "mongoose";
 import UserJob from "../models/userJob.model.js";
 import Job from "../models/job.model.js";
+import { jobQueue } from "../lib/job.queue.js";
+import fs from "fs";
+import path from "path";
+
+const PROFILES_BASE = path.resolve(process.cwd(), "browser-profiles");
+
+const getProfileDir = (userId) =>
+    path.join(PROFILES_BASE, `user_${String(userId)}`);
 
 const allowedStatuses = [
     "saved",
@@ -75,3 +83,31 @@ export const getUserJobs = async (req, res) => {
 };
 
 
+export const scrapeJobs = async (req, res) => {
+    try {
+        const userId = req.authenticatedUserId;
+
+        if (!userId) {
+            return res.status(401).json({ success: false, message: "Unautorized"})
+        }
+
+        const profilePath = getProfileDir(userId);
+
+        if (!fs.existsSync(profilePath)) {
+            return res.status(404).json({ success: false, message: "Chrome profile not found. Please connect LinkedIn first."});
+        }
+
+        await jobQueue.add("ScrapeJobs", {
+            userId
+        })
+        
+        return res.status(200).json({ success: true, message: "Job scraping queued Successfully"})
+    } catch (error) {
+        console.error("post scrape jobs:", error);
+
+        return res.status(500).json({
+            success: false,
+            message: "Failed to get user jobs"
+        });
+    }
+}

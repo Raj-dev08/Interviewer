@@ -9,7 +9,10 @@ import {
     getBrowserStatus,
     confirmBrowserLogin,
     closeBrowser,
-    getUserJobs
+    getUserJobs,
+    scrapeJobs,
+    getQualificationProfile,
+    updateQualificationProfile
 } from "../controller/automation.controller.js";
 
 const router = Router();
@@ -27,5 +30,10 @@ router.post("/browser/close", closeBrowser);
 
 // Jobs
 router.get("/jobs", getUserJobs);
+router.post("/jobs/scrape", scrapeJobs);
+
+// Qualification
+router.get("/qualification", getQualificationProfile);
+router.patch("/qualification", updateQualificationProfile);
 
 export default router;
