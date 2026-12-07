@@ -307,7 +307,7 @@ const scrapeJobs = async (userId, searchUrl, job) => {
             log.error("jobWorker.persistResults", error, { jobId: job.id });
         }
 
-        await dumpResults(job.id, results); // Comment out when you no longer need local JSON dumps.
+        //await dumpResults(job.id, results); // Comment out when you no longer need local JSON dumps.
  
 
         return {
