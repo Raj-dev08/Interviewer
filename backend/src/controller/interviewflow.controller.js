@@ -25,6 +25,18 @@ export const startInterview = async (req, res, next) => {
 
 
         const interview = await Interview.findById(id)
+        
+        if (!interview) {
+            return res.status(404).json({ message: "Interview not found" })
+        }
+
+        if (interview.status !== "scheduled") {
+            return res.status(400).json({ message: "Interview is not scheduled" })
+        }
+
+        if (interview.userId.toString() !== user._id.toString()) {
+            return res.status(403).json({ message: "You are not authorized to start this interview" })
+        }
 
         const interviewingForOther = await redis.set(
             redisKeyForInterView,
@@ -38,18 +50,7 @@ export const startInterview = async (req, res, next) => {
             return res.status(400).json({ message: "You are already in an interview" })
         }
 
-        if (!interview) {
-            return res.status(404).json({ message: "Interview not found" })
-        }
-
-        if (interview.status !== "scheduled") {
-            return res.status(400).json({ message: "Interview is not scheduled" })
-        }
-
-        if (interview.userId.toString() !== user._id.toString()) {
-            return res.status(403).json({ message: "You are not authorized to start this interview" })
-        }
-
+        
         const locked = await redis.set(
             redisLock,
             Date.now(),
