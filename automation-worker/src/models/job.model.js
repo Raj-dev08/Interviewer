@@ -44,18 +44,6 @@ const jobSchema = new mongoose.Schema({
         originalUrl: { type: String, default: null },
         scrapedAt: { type: Date, default: Date.now }
     },
-
-    emailProfile: {
-        type: mongoose.Schema.Types.ObjectId,
-        ref: "EmailOutreachProfile",
-        default: null
-    },
-
-    socialProfile: {
-        type: mongoose.Schema.Types.ObjectId,
-        ref: "SocialOutreachProfile",
-        default: null
-    }
 }, { timestamps: true });
 
 jobSchema.index({ title: "text", company: "text", description: "text" });

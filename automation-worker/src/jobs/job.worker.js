@@ -1,75 +1,257 @@
-import { Worker } from "bullmq";
+// BullMQ orchestrator worker that scrapes jobs and runs company and social workers in parallel.
+import { Worker, QueueEvents } from "bullmq";
 import { connectDB } from "../lib/db.js";
 import { redis } from "../lib/redis.js";
 import UserAutomation from "../models/userAutomationData.js";
 import Job from "../models/job.model.js";
+import EmailOutreach from "../models/emailoutreach.model.js";
+import SocialOutreach from "../models/socialoutreach.model.js";
 import { launchProfile, profileExists, waitForLoginState } from "../lib/linkedinBrowser.js";
-import {
-    JOB_LIMIT,
-    SKIP_JOBS,
-    SEARCH_PAGE_SIZE,
-    MAX_WEBSITE_BATCHES,
-    MAX_WEBSITE_DEPTH,
-    MAX_WEBSITE_PAGES
-} from "../lib/config.js";
+import { JOB_LIMIT, SKIP_JOBS } from "../lib/config.js";
 import { buildSearchUrl } from "../lib/searchUrl.js";
 import { markSessionInvalid } from "../lib/session.js";
-import { saveResultsToFile } from "../lib/results.js";
-import log from "../lib/logger.js";
-import { findJobIds } from "../scrapers/jobDiscovery.js";
-import { scrapeJob } from "../scrapers/jobScraper.js";
-import { scrapeCompanyPage } from "../scrapers/companyScraper.js";
-import { isLinkedInCompanyUrl } from "../lib/urls.js";
-import { scrapeAssociatedMembers } from "../scrapers/scrapeMembers.js";
+import { normalizeEmailEntries } from "../lib/emails.js";
+import { isLinkedInCompanyUrl, normalizeLinkedInCompanyUrl } from "../lib/urls.js";
+import { companyQueue } from "../lib/company.queue.js";
+import { socialQueue } from "../lib/social.queue.js";
+import { log } from "../lib/logger.js";
+import { saveErrorSnapshot, dumpResults } from "../lib/errorSnapshot.js";
+import { findJobIds, scrapeJob } from "../scrapers/jobs/index.js";
 
 await connectDB();
 
-// DUPLICATE CHECK
+const companyEvents = new QueueEvents("company", { connection: redis });
+const socialEvents = new QueueEvents("social", { connection: redis });
 
-const isJobAlreadyScraped = async (jobUrl) => {
-    return Boolean(await Job.exists({ link: jobUrl }));
+const multipliers = {
+    second: 1,
+    sec: 1,
+    minute: 60,
+    min: 60,
+    hour: 3600,
+    hr: 3600,
+    day: 86400,
+    week: 604800,
+    month: 2592000,
+    year: 31536000
 };
 
-// LINKEDIN JOB WORKER
+const isJobAlreadyScraped = async (jobUrl) => Boolean(await Job.exists({ link: jobUrl }));
+
+const parsePostedAt = (value) => {
+    if (!value || typeof value !== "string") return null;
+
+    const iso = new Date(value);
+    if (!Number.isNaN(iso.getTime())) return iso;
+
+    const match = value.toLowerCase().match(/(\d+)\s+(second|minute|hour|day|week|month|year)s?/);
+    if (!match) return null;
+
+    const seconds = Number(match[1]) * multipliers[match[2]];
+    return new Date(Date.now() - seconds * 1000);
+};
+
+const persistResults = async (outputs) => {
+    if (!outputs.length) return;
+
+    const jobOps = outputs.map(output => {
+        const { emailOutreach, socialOutreach, postedAt, ...fields } = output;
+        const filter = fields.link
+            ? { link: fields.link }
+            : { externalJobId: fields.externalJobId };
+
+        fields.postedAt = parsePostedAt(postedAt);
+
+        return { updateOne: { filter, update: { $set: fields }, upsert: true } };
+    });
+    await Job.bulkWrite(jobOps);
+
+    const links = outputs.map(o => o.link).filter(Boolean);
+    const externalIds = outputs.map(o => o.externalJobId).filter(Boolean);
+    const jobDocs = await Job.find({
+        $or: [{ link: { $in: links } }, { externalJobId: { $in: externalIds } }]
+    }).select("_id link externalJobId");
+
+    const jobIdByKey = new Map();
+    for (const doc of jobDocs) {
+        if (doc.link) jobIdByKey.set(`link:${doc.link}`, doc._id);
+        if (doc.externalJobId) jobIdByKey.set(`id:${doc.externalJobId}`, doc._id);
+    }
+
+    const emailDocs = [];
+    const socialDocs = [];
+    const touchedJobIds = new Set();
+
+    for (const output of outputs) {
+        const jobId = (output.link && jobIdByKey.get(`link:${output.link}`))
+            || jobIdByKey.get(`id:${output.externalJobId}`);
+        if (!jobId) continue;
+
+        touchedJobIds.add(String(jobId));
+
+        for (const e of output.emailOutreach || []) {
+            emailDocs.push({ ...e, jobId });
+        }
+        for (const s of (output.socialOutreach || []).filter(x => x.username)) {
+            socialDocs.push({ ...s, jobId });
+        }
+    }
+
+    const jobObjectIds = [...touchedJobIds]
+        .map(id => jobDocs.find(d => String(d._id) === id)?._id)
+        .filter(Boolean);
+
+    await Promise.all([
+        EmailOutreach.deleteMany({ jobId: { $in: jobObjectIds } }),
+        SocialOutreach.deleteMany({ jobId: { $in: jobObjectIds } })
+    ]);
+
+    if (emailDocs.length) await EmailOutreach.insertMany(emailDocs);
+    if (socialDocs.length) await SocialOutreach.insertMany(socialDocs);
+};
+
+const runCompanyAndSocial = async ({ userId, result, storageState }) => {
+    const { jobId, companyUrl, data } = result;
+    if (!companyUrl) return result;
+
+    await Promise.all([companyEvents.waitUntilReady(), socialEvents.waitUntilReady()]);
+
+    const payload = { userId, jobId, companyUrl, data, storageState };
+    const companyTask = companyQueue.add("ScrapeCompany", payload)
+        .then(queued => queued.waitUntilFinished(companyEvents, 600000));
+
+    const socialTask = isLinkedInCompanyUrl(companyUrl)
+        ? socialQueue.add("ScrapeSocial", payload)
+            .then(queued => queued.waitUntilFinished(socialEvents, 900000))
+        : Promise.resolve({ companySize: null, people: [], emails: [] });
+
+    const [companyRes, socialRes] = await Promise.allSettled([companyTask, socialTask]);
+
+    if (companyRes.status === "rejected") {
+        log.error("jobWorker.companyQueue", companyRes.reason, { jobId, url: companyUrl });
+    }
+    if (socialRes.status === "rejected") {
+        log.error("jobWorker.socialQueue", socialRes.reason, { jobId, url: companyUrl });
+    }
+
+    const companyData = companyRes.status === "fulfilled" ? companyRes.value : null;
+    const socialData = socialRes.status === "fulfilled" ? socialRes.value : null;
+
+    result.website = companyData?.website || null;
+    result.companySize = socialData?.companySize || null;
+    result.people = socialData?.people || [];
+    result.data.emails = normalizeEmailEntries([
+        ...(result.data?.emails || []),
+        ...(companyData?.emails || []),
+        ...(socialData?.emails || [])
+    ]);
+    return result;
+};
+
+const toSchemaOutput = (result) => {
+    const data = result.data || {};
+    const companyName = data.company || null;
+    const jobLink = result.jobUrl || data.jobUrl || null;
+    const linkedinCompanyUrl = normalizeLinkedInCompanyUrl(result.companyUrl);
+
+    const emailOutreach = (data.emails || []).map(e => ({
+        email: e.email,
+        name: e.name ?? null,
+        purpose: e.purpose ?? null,
+        isFounder: Boolean(e.isFounder),
+        angle: e.angle ?? null,
+        company: e.company ?? companyName
+    }));
+
+    const socialOutreach = (result.people || []).map(p => ({
+        platform: p.platform || "linkedin",
+        username: p.username || (p.url ? new URL(p.url).pathname.split("/").filter(Boolean).pop() : null),
+        name: p.name ?? null,
+        headline: p.headline ?? null,
+        canMessage: Boolean(p.canMessage),
+        email: (Array.isArray(p.emails) ? p.emails : [])
+            .map(e => (typeof e === "string" ? e : e?.email))
+            .filter(Boolean),
+        purpose: p.purpose ?? null,
+        isFounder: Boolean(p.isFounder),
+        angle: p.angle ?? null,
+        company: p.company ?? companyName
+    }));
+
+    return {
+        externalJobId: result.jobId || null,
+        title: data.title || null,
+        company: companyName,
+        companyDetails: {
+            website: result.website || null,
+            description: null,
+            industry: null,
+            size: result.companySize || null,
+            headquarters: null,
+            linkedinUrl: linkedinCompanyUrl
+        },
+        link: jobLink,
+        location: data.location || null,
+        workplaceType: data.workplaceType || null,
+        employmentType: data.employmentType || null,
+        experience: data.experience || null,
+        salary: {
+            min: null,
+            max: null,
+            currency: null,
+            raw: data.salary || null
+        },
+        description: data.description || null,
+        responsibilities: data.responsibilities || [],
+        requirements: data.requirements || [],
+        bonusQualifications: data.bonusQualifications || [],
+        skills: data.skills || [],
+        postedAt: data.postedDate || null,
+        applicantInfo: data.applicantInfo || null,
+        source: {
+            platform: "linkedin",
+            externalId: result.jobId || null,
+            originalUrl: jobLink,
+            scrapedAt: new Date().toISOString()
+        },
+        emailOutreach,
+        socialOutreach
+    };
+};
 
 const scrapeJobs = async (userId, searchUrl, job) => {
     const startedAt = Date.now();
+    log.start({ jobId: job.id });
 
     if (!await profileExists(userId)) {
         throw new Error("LinkedIn profile not found. Connect LinkedIn first.");
     }
 
     let context;
-
     try {
         context = await launchProfile(userId, { width: 1366, height: 900 });
     } catch (error) {
         throw new Error(`Could not open saved browser profile: ${error.message}`);
     }
 
+    let page;
     try {
-        const page = context.pages()[0] || await context.newPage();
-
-        await page.goto(searchUrl, {
-            waitUntil: "domcontentloaded",
-            timeout: 60000
-        });
+        page = context.pages()[0] || await context.newPage();
+        await page.goto(searchUrl, { waitUntil: "domcontentloaded", timeout: 60000 });
 
         const status = await waitForLoginState(page, 6);
-
         if (status !== "connected") {
             const reason = status === "verification_required"
                 ? "LinkedIn requires verification. Reconnect from the dashboard."
                 : "LinkedIn session expired. Reconnect from the dashboard.";
-
             await markSessionInvalid(userId, reason);
             throw new Error(reason);
         }
 
         await page.waitForTimeout(3000);
+        const storageState = await context.storageState();
 
         const jobIds = await findJobIds(page, JOB_LIMIT, SKIP_JOBS, searchUrl);
-
         if (!jobIds.length) throw new Error("No jobs found in LinkedIn search results.");
 
         const results = [];
@@ -85,193 +267,94 @@ const scrapeJobs = async (userId, searchUrl, job) => {
         });
 
         for (const jobId of jobIds) {
-            const jobStartedAt = Date.now();
             const jobUrl = `https://www.linkedin.com/jobs/view/${jobId}/`;
 
             try {
                 if (await isJobAlreadyScraped(jobUrl)) {
-                    skippedJobs.push({
-                        jobId,
-                        jobUrl,
-                        reason: "Already exists in Job collection",
-                        skippedAt: new Date().toISOString()
-                    });
-
+                    skippedJobs.push({ jobId, jobUrl });
                     processed++;
-                    log("JOB", "Skipping already scraped job", { jobId, jobUrl });
                     await updateProgress();
                     continue;
                 }
 
                 let result = await scrapeJob(page, jobUrl);
-
                 if (!result) {
-                    failedJobs.push({
-                        jobId,
-                        jobUrl,
-                        stage: "job-extraction",
-                        error: "Job scraper returned null",
-                        failedAt: new Date().toISOString()
-                    });
-
+                    failedJobs.push({ jobId, jobUrl, stage: "job-extraction" });
                     processed++;
                     await updateProgress();
                     continue;
                 }
 
-                if (result.companyUrl) {
-                    result = await scrapeCompanyPage(page, result.companyUrl, result);
-                }
-                if (isLinkedInCompanyUrl(result.companyUrl)) {
-                    result = await scrapeAssociatedMembers(page, result, result.companyUrl);
-                }
-
-                if (result) {
-                    result.processingDurationMs = Date.now() - jobStartedAt;
-                    results.push(result);
-                }
-
-                processed++;
-
-                log("JOB SCRAPER", "Job pipeline completed");
-
-                await updateProgress();
+                log.start({ jobId, company: result.data?.company || null, title: result.data?.title || null });
+                result = await runCompanyAndSocial({ userId, result, storageState });
+                results.push(toSchemaOutput(result));
             } catch (error) {
-                failedJobs.push({
-                    jobId,
-                    jobUrl,
-                    stage: "job-processing",
-                    error: error.message,
-                    failedAt: new Date().toISOString()
-                });
-
-                processed++;
-
-                log("JOB LOOP ERROR", "Job processing failed", {
-                    jobId,
-                    jobUrl,
-                    error: error.message,
-                    durationMs: Date.now() - jobStartedAt
-                });
-
-                await updateProgress();
+                failedJobs.push({ jobId, jobUrl, stage: "job-processing", error: error.message });
+                log.error("jobWorker.scrapeJobs", error, { jobId, url: jobUrl });
+                await saveErrorSnapshot("jobWorker.scrapeJobs", page, error);
             }
+
+            processed++;
+            await updateProgress();
         }
 
-        const allEmails = [...new Set(
-            results.flatMap(result =>
-                (result.data?.emails || [])
-                    .map(entry => typeof entry === "string" ? entry : entry?.email)
-                    .filter(Boolean)
-            )
-        )];
+        const durationMs = Date.now() - startedAt;
+        log.done({ jobId: job.id, durationMs, scraped: results.length, failed: failedJobs.length });
 
-        const summary = {
+        try {
+            await persistResults(results);
+        } catch (error) {
+            log.error("jobWorker.persistResults", error, { jobId: job.id });
+        }
+
+        await dumpResults(job.id, results); // Comment out when you no longer need local JSON dumps.
+ 
+
+        return {
             success: true,
             userId,
-            searchUrl,
-            configuration: {
-                jobLimit: JOB_LIMIT,
-                skipJobs: SKIP_JOBS,
-                searchPageSize: SEARCH_PAGE_SIZE,
-                maxWebsitePages: MAX_WEBSITE_PAGES,
-                maxWebsiteDepth: MAX_WEBSITE_DEPTH,
-                maxWebsiteBatches: MAX_WEBSITE_BATCHES
-            },
             startedAt: new Date(startedAt).toISOString(),
             completedAt: new Date().toISOString(),
+            durationMs,
             totalFound: jobIds.length,
             totalScraped: results.length,
             totalSkipped: skippedJobs.length,
             totalFailed: failedJobs.length,
-            totalEmailsFound: allEmails.length,
-            allEmails,
-            totalWebsitePages: results.reduce((total, result) => total + (result.companyData?.websitePagesVisited || 0), 0),
-            totalRedirectsFollowed: results.reduce((total, result) => total + (result.companyData?.websiteRedirects?.length || 0), 0),
-            totalWebsiteErrors: results.reduce((total, result) => total + (result.companyData?.websiteErrors?.length || 0), 0),
-            durationMs: Date.now() - startedAt,
-            discoveredJobIds: jobIds,
-            skippedJobs,
-            failedJobs,
             jobs: results
         };
-
-        // Save complete results to disk.
-        let resultsFile = null;
-
-        try {
-            resultsFile = await saveResultsToFile(userId, summary);
-        } catch (error) {
-            log("RESULT EXPORT ERROR", "Could not save results file", { error: error.message });
-        }
-
-        summary.resultsFile = resultsFile;
-
-        // log("JOB SCRAPER", "Scraping run completed", {
-        //     totalFound: summary.totalFound,
-        //     totalScraped: summary.totalScraped,
-        //     totalSkipped: summary.totalSkipped,
-        //     totalFailed: summary.totalFailed,
-        //     totalEmailsFound: summary.totalEmailsFound,
-        //     totalWebsitePages: summary.totalWebsitePages,
-        //     totalRedirectsFollowed: summary.totalRedirectsFollowed,
-        //     totalWebsiteErrors: summary.totalWebsiteErrors,
-        //     durationMs: summary.durationMs,
-        //     resultsFile
-        // });
-
-        // Print the entire result, including job descriptions and page content.
-        console.log("\n========== COMPLETE SCRAPING RESULTS ==========\n");
-        //console.log(JSON.stringify(summary, null, 2));
-        console.log("\n========== END SCRAPING RESULTS ==========\n");
-
-        return summary;
+    } catch (error) {
+        log.error("jobWorker.scrapeJobs", error, { jobId: job.id, url: page?.url?.() || searchUrl });
+        if (page) await saveErrorSnapshot("jobWorker.scrapeJobs", page, error);
+        throw error;
     } finally {
         await context.close().catch(error => {
-            log("BROWSER ERROR", "Browser close failed", { error: error.message });
+            log.error("jobWorker.closeContext", error, { jobId: job.id });
         });
     }
 };
-
-// BULLMQ WORKER
 
 const jobWorker = new Worker("job", async (job) => {
     if (job.name !== "ScrapeJobs") return;
 
     const { userId } = job.data;
     const userPref = await UserAutomation.findOne({ userId });
-
     if (!userPref) throw new Error("User automation preferences not found.");
-
     if (!userPref?.browserSession?.userConfirmedLogin) {
         throw new Error("LinkedIn is not connected. Connect it from the dashboard first.");
     }
 
     const searchUrl = buildSearchUrl(userPref.searchPreference || []);
-
-    log("JOB WORKER", "Starting LinkedIn job scraping", {
-        userId,
-        skip: SKIP_JOBS,
-        limit: JOB_LIMIT,
-        searchUrl
-    });
-
     const result = await scrapeJobs(userId, searchUrl, job);
-
     return { success: true, data: result };
 }, {
     concurrency: 1,
     connection: redis
 });
 
-// SHUTDOWN
-
 const shutdown = async () => {
-    await jobWorker.close();
+    await Promise.all([jobWorker.close(), companyEvents.close(), socialEvents.close()]);
     process.exit(0);
 };
 
 process.once("SIGINT", shutdown);
 process.once("SIGTERM", shutdown);
-
-console.log("[JOB WORKER] Listening for scraping jobs");

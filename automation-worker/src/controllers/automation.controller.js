@@ -1,5 +1,7 @@
 
+// Automation profile and LinkedIn status HTTP handlers.
 import UserAutomation from "../models/userAutomationData.js";
+import { log } from "../lib/logger.js";
 
 export const getAutomationProfile = async (req, res) => {
     try {
@@ -27,7 +29,7 @@ export const getAutomationProfile = async (req, res) => {
             data: profile
         });
     } catch (error) {
-        console.error("Get automation profile:", error);
+        log.error("automationController.getAutomationProfile", error, { userId: req.authenticatedUserId });
 
         return res.status(500).json({
             success: false,
@@ -107,7 +109,7 @@ export const updateAutomationPreferences = async (req, res) => {
             data: profile
         });
     } catch (error) {
-        console.error("Update automation preferences:", error);
+        log.error("automationController.updateAutomationPreferences", error, { userId: req.authenticatedUserId });
 
         return res.status(500).json({
             success: false,
@@ -140,7 +142,7 @@ export const getLinkedInStatus = async (req, res) => {
             }
         });
     } catch (error) {
-        console.error("Get LinkedIn status:", error);
+        log.error("automationController.getLinkedInStatus", error, { userId: req.authenticatedUserId });
 
         return res.status(500).json({
             success: false,

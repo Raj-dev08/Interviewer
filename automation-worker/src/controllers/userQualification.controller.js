@@ -1,4 +1,6 @@
+// User qualification profile HTTP handlers.
 import UserQualification from "../models/userQualification.js";
+import { log } from "../lib/logger.js";
 
 export const getQualificationProfile = async (req, res) => {
     try {
@@ -13,7 +15,7 @@ export const getQualificationProfile = async (req, res) => {
 
         return res.json({ success: true, data: profile });
     } catch (error) {
-        console.error("Get qualification profile:", error);
+        log.error("userQualificationController.getQualificationProfile", error, { userId: req.authenticatedUserId });
         return res.status(500).json({ success: false, message: "Failed to get qualification profile" });
     }
 };
@@ -64,7 +66,7 @@ export const updateQualificationProfile = async (req, res) => {
 
         return res.json({ success: true, data: profile });
     } catch (error) {
-        console.error("Update qualification profile:", error);
+        log.error("userQualificationController.updateQualificationProfile", error, { userId: req.authenticatedUserId });
         return res.status(500).json({ success: false, message: "Failed to update qualification profile" });
     }
 };

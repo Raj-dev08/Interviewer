@@ -1,5 +1,6 @@
+// Marks a user's LinkedIn browser session as disconnected with an error reason.
 import UserAutomation from "../models/userAutomationData.js";
-import log from "./logger.js";
+import { log } from "./logger.js";
 
 export const markSessionInvalid = (userId, reason) => UserAutomation.updateOne(
     { userId },
@@ -12,8 +13,5 @@ export const markSessionInvalid = (userId, reason) => UserAutomation.updateOne(
         }
     }
 ).catch(error => {
-    log("SESSION ERROR", "Could not update browser session", {
-        userId,
-        error: error.message
-    });
+    log.error("session.markSessionInvalid", error, { userId });
 });

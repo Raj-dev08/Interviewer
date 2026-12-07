@@ -32,9 +32,11 @@ export const normalizeEmails = (emails = []) => [
 
 const createEmailEntry = (email, fields = {}) => ({
     email: String(email).trim().toLowerCase(),
+    name: fields.name ?? null,
     purpose: fields.purpose ?? null,
     isFounder: Boolean(fields.isFounder),
     angle: fields.angle ?? null,
+    company: fields.company ?? null,
     source: fields.source ?? null
 });
 
@@ -57,9 +59,11 @@ export const normalizeEmailEntries = (entries = []) => {
 
         map.set(email, {
             email,
+            name: existing.name || incoming.name,
             purpose: existing.purpose || incoming.purpose,
             isFounder: existing.isFounder || incoming.isFounder,
             angle: existing.angle || incoming.angle,
+            company: existing.company || incoming.company,
             source: incoming.source || existing.source
         });
     }

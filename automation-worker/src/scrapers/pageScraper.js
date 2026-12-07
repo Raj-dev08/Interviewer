@@ -1,7 +1,6 @@
+// Extracts visible text, links, and email candidates from the active page.
 import { extractEmailsFromText, normalizeEmails } from "../lib/emails.js";
 import { WEBSITE_PAGE_WAIT } from "../lib/config.js";
-
-// REUSABLE PAGE EXTRACTION
 
 export const scrapePageContent = async (page, url = null) => {
     await page.evaluate(() => {
@@ -30,7 +29,7 @@ export const scrapePageContent = async (page, url = null) => {
         pageData.text,
         ...pageData.links.map(link => {
             let href = link.href;
-            try { href = decodeURIComponent(href); } catch {}
+            try { href = decodeURIComponent(href); } catch { /* ignore malformed URI */ }
             return `${link.text} ${href}`;
         })
     ];
@@ -43,7 +42,6 @@ export const scrapePageContent = async (page, url = null) => {
         title: pageData.title,
         text: pageData.text,
         links: pageData.links,
-        emailCandidates,
-        scrapedAt: new Date().toISOString()
+        emailCandidates
     };
 };

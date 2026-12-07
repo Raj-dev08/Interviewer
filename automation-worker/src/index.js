@@ -4,6 +4,7 @@ dotenv.config();
 import express from "express";
 
 import { connectDB } from "./lib/db.js";
+import { log } from "./lib/logger.js";
 import { internalAuth } from "./middleware/worker.middleware.js";
 import automationRoutes from "./routes/automation.routes.js";
 import browserRoutes from "./routes/browser.routes.js";
@@ -38,11 +39,9 @@ const startServer = async () => {
     try {
         await connectDB();
 
-        app.listen(PORT, "0.0.0.0", () => {
-            console.log(`[AUTOMATION] Server running on port ${PORT}`);
-        });
+        app.listen(PORT, "0.0.0.0");
     } catch (error) {
-        console.error("[AUTOMATION] Startup failed:", error);
+        log.error("index.startServer", error);
         process.exit(1);
     }
 };

@@ -1,3 +1,4 @@
+// Runs OpenAI extraction and selection prompts with validation and retries.
 import { openai, AI_MODEL, parseAIJson } from "../lib/ai.js";
 import { normalizeEmailEntries } from "../lib/emails.js";
 import { normalizeWebsiteUrl, getHostname, normalizePageUrl, isSameWebsiteDomain } from "../lib/urls.js";
@@ -7,9 +8,7 @@ import * as linkSelection from "../prompts/linkSelection.js";
 import * as emailExtraction from "../prompts/websiteEmailExtraction.js";
 import * as peopleSelection from "../prompts/peopleSelection.js";
 import * as profileAnalysis from "../prompts/profileAnalysis.js";
-import log from "../lib/logger.js";
-
-// GENERIC AI CALL — prompt in, validated JSON out, retries on failure
+import { log } from "../lib/logger.js";
 
 const defaultRetry = (lastError, previousOutput) => `
 Your previous response failed.
@@ -30,7 +29,7 @@ export const askAI = async ({
     buildRetry,
     maxAttempts = 3,
     temperature = 0.1,
-    step = "AI"
+    where = "aiService.askAI"
 }) => {
     const retryMessage = buildRetry || defaultRetry;
     let lastError;
@@ -64,35 +63,24 @@ export const askAI = async ({
             return result;
         } catch (error) {
             lastError = error.message;
-            log(`${step} ERROR`, "AI attempt failed", { attempt, error: error.message });
+            log.error(where, error, { attempt });
         }
     }
 
     throw new Error(`AI extraction failed after ${maxAttempts} attempts: ${lastError}`);
 };
 
-// JOB DATA EXTRACTION
-
 export const extractJobWithAI = async (pageData) => {
-    const result = await askAI({
+    return askAI({
         system: jobExtraction.system,
         user: jobExtraction.buildUser(pageData),
         validate: jobExtraction.validate,
         context: { pageData },
         buildRetry: jobExtraction.buildRetry,
         maxAttempts: 3,
-        step: "JOB AI"
+        where: "aiService.extractJobWithAI"
     });
-
-    log("JOB AI", "Job data extracted", {
-        title: result.title,
-        company: result.company
-    });
-
-    return result;
 };
-
-// LINKEDIN ABOUT PAGE WEBSITE DISCOVERY
 
 export const discoverCompanyWebsite = async (aboutData, companyName) => {
     const links = aboutData.links.filter(link => {
@@ -105,48 +93,25 @@ export const discoverCompanyWebsite = async (aboutData, companyName) => {
 
     if (!links.length) return null;
 
-    log("WEBSITE DISCOVERY", "Evaluating LinkedIn About page links", {
-        company: companyName,
-        linksFound: links.length
-    });
-
     try {
         const parsed = await askAI({
             system: websiteDiscovery.system,
             user: websiteDiscovery.buildUser({ aboutData, companyName, links }),
             maxAttempts: 1,
-            step: "WEBSITE DISCOVERY"
+            where: "aiService.discoverCompanyWebsite"
         });
 
         if (typeof parsed.website !== "string") return null;
 
         const matchedLink = links.find(link => link.href === parsed.website);
+        if (!matchedLink) return null;
 
-        if (!matchedLink) {
-            log("WEBSITE DISCOVERY", "AI selected an invalid website URL", {
-                selected: parsed.website
-            });
-            return null;
-        }
-
-        const website = normalizeWebsiteUrl(matchedLink.href);
-
-        log("WEBSITE DISCOVERY", "Official website discovered", {
-            company: companyName,
-            website
-        });
-
-        return website;
+        return normalizeWebsiteUrl(matchedLink.href);
     } catch (error) {
-        log("WEBSITE DISCOVERY ERROR", "AI discovery failed", {
-            company: companyName,
-            error: error.message
-        });
+        log.error("aiService.discoverCompanyWebsite", error, { company: companyName });
         return null;
     }
 };
-
-// AI WEBSITE LINK SELECTION
 
 export const selectUsefulWebsiteLinks = async ({
     pageData,
@@ -172,24 +137,19 @@ export const selectUsefulWebsiteLinks = async ({
     const uniqueCandidates = [...new Map(candidates.map(link => [link.href, link])).values()];
     if (!uniqueCandidates.length) return [];
 
-    log("WEBSITE CRAWLER", "Evaluating website links", {
-        page: pageData.url,
-        links: uniqueCandidates.length
-    });
-
     try {
         const parsed = await askAI({
             system: linkSelection.system,
             user: linkSelection.buildUser({ pageData, companyName, jobData, uniqueCandidates }),
             maxAttempts: 1,
-            step: "WEBSITE CRAWLER"
+            where: "aiService.selectUsefulWebsiteLinks"
         });
 
         if (!Array.isArray(parsed.urls)) throw new Error("AI response must contain a urls array.");
 
         const allowedUrls = new Set(uniqueCandidates.map(link => link.href));
 
-        const selectedUrls = [...new Set(
+        return [...new Set(
             parsed.urls
                 .filter(url => typeof url === "string")
                 .map(normalizePageUrl)
@@ -198,23 +158,11 @@ export const selectUsefulWebsiteLinks = async ({
                 .filter(url => isSameWebsiteDomain(url, rootHostname))
                 .filter(url => !visitedUrls.has(url))
         )].slice(0, 5);
-
-        log("WEBSITE CRAWLER", "Selected pages", {
-            sourcePage: pageData.url,
-            selected: selectedUrls
-        });
-
-        return selectedUrls;
     } catch (error) {
-        log("WEBSITE CRAWLER ERROR", "AI link evaluation failed", {
-            page: pageData.url,
-            error: error.message
-        });
+        log.error("aiService.selectUsefulWebsiteLinks", error, { url: pageData.url });
         return [];
     }
 };
-
-// AI WEBSITE EMAIL EXTRACTION
 
 export const extractWebsiteEmailsWithAI = async ({
     pageData,
@@ -240,17 +188,16 @@ export const extractWebsiteEmailsWithAI = async ({
             validate: emailExtraction.validate,
             context: { candidates },
             maxAttempts: 1,
-            step: "WEBSITE EMAIL AI"
+            where: "aiService.extractWebsiteEmailsWithAI"
         });
 
         return normalizeEmailEntries(
             parsed.emails.map(entry => ({ ...entry, source: "ai" }))
         );
     } catch (error) {
-        log("WEBSITE EMAIL AI ERROR", "Batch extraction failed", {
-            page: pageData.url,
-            batch: batchNumber,
-            error: error.message
+        log.error("aiService.extractWebsiteEmailsWithAI", error, {
+            url: pageData.url,
+            batch: batchNumber
         });
         return [];
     }
@@ -265,26 +212,15 @@ export const selectPeopleWithAI = async ({ candidates, companyName, jobData, lim
             context: { candidates, limit },
             buildRetry: peopleSelection.buildRetry,
             maxAttempts: 2,
-            step: "PEOPLE SELECTION"
-        });
-
-        log("PEOPLE SELECTION", "People selected", {
-            company: companyName,
-            candidates: candidates.length,
-            selected: parsed.selected.length
+            where: "aiService.selectPeopleWithAI"
         });
 
         return parsed.selected;
     } catch (error) {
-        log("PEOPLE SELECTION ERROR", "AI selection failed", {
-            company: companyName,
-            error: error.message
-        });
+        log.error("aiService.selectPeopleWithAI", error, { company: companyName });
         return [];
     }
 };
-
-// AI PROFILE ANALYSIS — emails, github, portfolio, purpose and angle for one person
 
 export const analyzeProfileWithAI = async ({ person, profile, contact, github, links, websites, jobData, companyName }) => {
     const user = profileAnalysis.buildUser({ person, profile, contact, github, links, websites, jobData, companyName });
@@ -300,13 +236,10 @@ export const analyzeProfileWithAI = async ({ person, profile, contact, github, l
             },
             buildRetry: profileAnalysis.buildRetry,
             maxAttempts: 2,
-            step: "PROFILE AI"
+            where: "aiService.analyzeProfileWithAI"
         });
     } catch (error) {
-        log("PROFILE AI ERROR", "Profile analysis failed", {
-            person: person.name,
-            error: error.message
-        });
+        log.error("aiService.analyzeProfileWithAI", error, { person: person.name });
         return null;
     }
 };

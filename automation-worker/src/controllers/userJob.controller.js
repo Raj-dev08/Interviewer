@@ -1,8 +1,10 @@
 
+// User job listing and scrape-enqueue HTTP handlers.
 import mongoose from "mongoose";
 import UserJob from "../models/userJob.model.js";
 import Job from "../models/job.model.js";
 import { jobQueue } from "../lib/job.queue.js";
+import { log } from "../lib/logger.js";
 import fs from "fs";
 import path from "path";
 
@@ -73,7 +75,7 @@ export const getUserJobs = async (req, res) => {
             }
         });
     } catch (error) {
-        console.error("Get user jobs:", error);
+        log.error("userJobController.getUserJobs", error, { userId: req.authenticatedUserId });
 
         return res.status(500).json({
             success: false,
@@ -103,7 +105,7 @@ export const scrapeJobs = async (req, res) => {
         
         return res.status(200).json({ success: true, message: "Job scraping queued Successfully"})
     } catch (error) {
-        console.error("post scrape jobs:", error);
+        log.error("userJobController.scrapeJobs", error, { userId: req.authenticatedUserId });
 
         return res.status(500).json({
             success: false,

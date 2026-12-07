@@ -1,12 +1,8 @@
-const log = (step, message, data = null) => {
-    const output = `[${step}] ${message}`;
+// Minimal structured logger for job start, completion, and error reporting.
+const formatError = (error) => (error instanceof Error ? error.message : String(error));
 
-    if (step.includes("ERROR")) {
-        console.error(output, data ?? "");
-        return;
-    }
-
-    console.log(output, data ?? "");
+export const log = {
+    start: (ctx = {}) => console.log("[START]", ctx),
+    done: (ctx = {}) => console.log("[DONE]", ctx),
+    error: (where, error, ctx = {}) => console.error("[ERROR]", where, formatError(error), ctx)
 };
-
-export default log;

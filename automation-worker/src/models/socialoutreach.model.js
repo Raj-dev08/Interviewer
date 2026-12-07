@@ -4,7 +4,8 @@ const socialOutreachSchema = new mongoose.Schema(
     {
         platform: {
             type: String,
-            required: true
+            required: true,
+            default: "LinkedIn"
         },
         username: {
             type: String,
@@ -21,6 +22,9 @@ const socialOutreachSchema = new mongoose.Schema(
         canMessage: {
             type: Boolean,
             default: false
+        },
+        email: {
+            type: [String],
         },
         purpose: {
             type: String,

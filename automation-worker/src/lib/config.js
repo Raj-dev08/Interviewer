@@ -5,8 +5,8 @@ export const SEARCH_PAGE_SIZE = 25;
 // Website crawling limits
 export const COMPANY_TEXT_LIMIT = 10000;
 export const MAX_WEBSITE_BATCHES = 8;
-export const MAX_WEBSITE_PAGES = 8;
-export const MAX_WEBSITE_DEPTH = 2;
+export const MAX_WEBSITE_PAGES = 2;
+export const MAX_WEBSITE_DEPTH = 1;
 export const WEBSITE_PAGE_WAIT = 1500;
 
 // People scraping limits
@@ -19,4 +19,4 @@ export const PEOPLE_MAX_LOAD_MORE = 8;      // max "Show more results" clicks
 export const PEOPLE_LIST_WAIT = 1800;
 export const PEOPLE_PROFILE_TEXT_LIMIT = 3000;
 export const PEOPLE_CACHE_TTL = 3600;       // seconds the company page state lives in Redis
-export const PEOPLE_MAX_PORTFOLIO_CRAWLS = 3;
+export const PEOPLE_MAX_PORTFOLIO_CRAWLS = 10; // total portfolio pages per company

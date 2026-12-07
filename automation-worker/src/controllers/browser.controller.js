@@ -1,4 +1,6 @@
+// LinkedIn login browser session lifecycle HTTP handlers.
 import UserAutomation from "../models/userAutomationData.js";
+import { log } from "../lib/logger.js";
 import {
   launchProfile,
   profileExists,
@@ -52,7 +54,7 @@ const getOrLaunchSession = (userId) => {
         // User closed the window manually before login was finalized.
         updateBrowserStatus(userId, "closed", {
           "browserSession.lastDisconnectedAt": new Date()
-        }).catch((error) => console.error("[BROWSER] Close update:", error.message));
+        }).catch((error) => log.error("browserController.onClose", error, { userId }));
       });
 
       return session;
@@ -76,7 +78,7 @@ const closeSession = async (userId) => {
   sessions.delete(key);
 
   await session.context.close().catch((error) =>
-    console.error("[BROWSER] Close failed:", error.message)
+    log.error("browserController.closeSession", error, { userId })
   );
 };
 
@@ -142,11 +144,11 @@ const runConnectFlow = async (userId) => {
 };
 
 const failWith = async (res, userId, label, error) => {
-  console.error(`[BROWSER] ${label}:`, error);
+  log.error(`browserController.${label}`, error, { userId });
 
   await updateBrowserStatus(userId, "error", {
     "browserSession.lastError": error.message
-  }).catch(() => {});
+  }).catch((statusError) => log.error("browserController.failWith", statusError, { userId }));
 
   return res.status(500).json({ success: false, message: describeError(error) });
 };
@@ -190,7 +192,9 @@ export const getBrowserStatus = async (req, res) => {
 
     if (session) {
       if (session.finalizing) {
-        await session.finalizing.catch(() => {});
+        await session.finalizing.catch((error) =>
+          log.error("browserController.getBrowserStatus", error, { userId })
+        );
         return res.json({ success: true, data: { status: "connected", browserOpen: false } });
       }
 
@@ -278,6 +282,7 @@ export const closeBrowser = async (req, res) => {
 
     return res.json({ success: true, message: "Browser closed" });
   } catch (error) {
+    log.error("browserController.closeBrowser", error, { userId });
     return res.status(500).json({ success: false, message: error.message });
   }
 };

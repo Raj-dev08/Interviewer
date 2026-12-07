@@ -4,8 +4,11 @@
   "description": "",
   "main": "index.js",
   "scripts": {
-    "dev": "concurrently \"nodemon src/index.js\" \"nodemon src/jobs/job.worker.js\"",
-    "start": "node src/index.js"
+    "dev": "concurrently \"nodemon src/index.js\" \"nodemon src/jobs/job.worker.js\" \"nodemon src/jobs/company.worker.js\" \"nodemon src/jobs/social.worker.js\"",
+    "start": "node src/index.js",
+    "worker:job": "node src/jobs/job.worker.js",
+    "worker:company": "node src/jobs/company.worker.js",
+    "worker:social": "node src/jobs/social.worker.js"
   },
   "keywords": [],
   "author": "",
