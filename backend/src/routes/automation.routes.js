@@ -12,7 +12,8 @@ import {
     getUserJobs,
     scrapeJobs,
     getQualificationProfile,
-    updateQualificationProfile
+    updateQualificationProfile,
+    getJobsProgress
 } from "../controller/automation.controller.js";
 
 const router = Router();
@@ -35,5 +36,7 @@ router.post("/jobs/scrape", scrapeJobs);
 // Qualification
 router.get("/qualification", getQualificationProfile);
 router.patch("/qualification", updateQualificationProfile);
+
+router.get("/queue/progress", getJobsProgress);
 
 export default router;

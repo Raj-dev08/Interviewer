@@ -7,6 +7,8 @@ import {
     PEOPLE_LIST_WAIT
 } from "../../lib/config.js";
 
+import { askMiniAI } from "../../lib/mini.ai.js";
+
 const ASSOCIATED_MEMBERS_RE = /([\d,]+)\s+associated members?/i;
 
 const parseMemberCount = (text) => {
@@ -45,6 +47,28 @@ export const readCounts = async (page) => {
 
     if (parseMemberCount(countText) === null) {
         countText = await page.locator("body").innerText({ timeout: 3000 }).catch(() => null);
+    }
+
+    if (parseMemberCount(countText) === null) {
+        const pageContext = (countText || "").slice(0, 8000);
+        const system = `
+            Extract the company's associated employee/member count from this LinkedIn company page text.
+
+            Return ONLY a single integer representing the count.
+            If no reliable count exists, return null.
+        `;
+
+        const user = ` PageContext: ${pageContext}`;
+        const aiResult = await askMiniAI(system, user);
+
+        const match = aiResult?.match(/\b\d[\d,]*\b/);
+        const parsed = match
+            ? Number.parseInt(match[0].replace(/,/g, ""), 10)
+            : null;
+
+        if (Number.isInteger(parsed) && parsed >= 0) {
+            countText = `${parsed} associated members`;
+        }
     }
 
     const employeeCount = parseMemberCount(countText);
@@ -101,7 +125,7 @@ const loadMore = async (page) => {
     const button = page.locator('button:has-text("Show more results")').first();
     if (!(await button.count()) || !(await button.isVisible().catch(() => false))) return false;
 
-    await button.scrollIntoViewIfNeeded().catch(() => {});
+    await button.scrollIntoViewIfNeeded().catch(() => { });
     await button.click();
     await page.waitForTimeout(PEOPLE_LIST_WAIT);
     return true;

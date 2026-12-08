@@ -33,6 +33,20 @@ type LinkedInProfile = {
   pictureUrl?: string;
 };
 
+
+export type QueueJob = {
+  id: string;
+  name: string;
+  state: string;
+  progress: number | Record<string, any>;
+  result: any;
+  error: string | null;
+  createdAt: number;
+  processedAt: number | null;
+  finishedAt: number | null;
+};
+
+
 export type AutomationProfile = {
   userId?: string;
   email?: string;
@@ -136,6 +150,9 @@ type AutomationState = {
   loadingQualification: boolean;
   savingQualification: boolean;
   loadingJobs: boolean;
+  queueJobs: QueueJob[];
+  loadingProgress: boolean;
+  fetchJobsProgress: (silent?: boolean) => Promise<void>;
 
   // Automation
   scrapeJobs: () => Promise<boolean>;
@@ -158,6 +175,8 @@ export const useAutomationStore = create<AutomationState>((set, get) => ({
   profile: null,
   qualification: null,
   userJobs: [],
+  queueJobs: [],
+  loadingProgress: false,
 
   browserStatus: "idle",
   loading: false,
@@ -188,6 +207,30 @@ export const useAutomationStore = create<AutomationState>((set, get) => ({
       if (!silent) set({ loading: false });
     }
   },
+
+
+  fetchJobsProgress: async (silent = false) => {
+    if (!silent) set({ loadingProgress: true });
+
+    try {
+      const res = await axiosInstance.get("/automation/queue/progress");
+
+      // The worker returns { total, jobs } directly.
+      const jobs = Array.isArray(res.data.jobs) ? res.data.jobs : [];
+
+      set({ queueJobs: jobs });
+    } catch (error: any) {
+      // Polling should not spam the user with error toasts.
+      if (!silent) {
+        toast.error(
+          error.response?.data?.message || "Failed to load job progress"
+        );
+      }
+    } finally {
+      if (!silent) set({ loadingProgress: false });
+    }
+  },
+
 
   // Open LinkedIn browser
   connectLinkedIn: async () => {
@@ -297,6 +340,9 @@ export const useAutomationStore = create<AutomationState>((set, get) => ({
       const res = await axiosInstance.post("/automation/jobs/scrape");
 
       toast.success(res.data.message || "Job scraping started");
+
+      await get().fetchJobsProgress(true);
+
       return true;
     } catch (error: any) {
       toast.error(error.response?.data?.message || "Failed to start job scraping");
@@ -305,7 +351,6 @@ export const useAutomationStore = create<AutomationState>((set, get) => ({
       set({ scraping: false });
     }
   },
-
   // Fetch qualification profile
   fetchQualification: async () => {
     set({ loadingQualification: true });

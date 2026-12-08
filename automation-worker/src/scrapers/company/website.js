@@ -48,8 +48,6 @@ export const scrapeExternalCompanyWebsite = async (page, websiteUrl, result) => 
     const website = normalizePageUrl(websiteUrl);
     if (!website || !result) return result;
 
-    let rootHostname = getHostname(website);
-    if (!rootHostname) return result;
 
     const visitedUrls = new Set();
     const queuedUrls = new Set([website]);
@@ -69,10 +67,9 @@ export const scrapeExternalCompanyWebsite = async (page, websiteUrl, result) => 
             await page.waitForTimeout(1500);
 
             const pageData = await scrapePageContent(page, currentUrl);
-            const resolvedUrl = normalizePageUrl(pageData.url);
+            const resolvedUrl = normalizePageUrl(pageData.url);//will remove the unwanted params better for clean result
             if (!resolvedUrl) throw new Error(`Invalid redirect destination: ${pageData.url}`);
 
-            rootHostname = getHostname(resolvedUrl);
             if (visitedUrls.has(resolvedUrl) && resolvedUrl !== currentUrl) continue;
 
             visitedUrls.add(resolvedUrl);
@@ -88,7 +85,6 @@ export const scrapeExternalCompanyWebsite = async (page, websiteUrl, result) => 
                 pageData,
                 companyName: result.data?.company,
                 jobData: result.data,
-                rootHostname,
                 visitedUrls: new Set([...visitedUrls, ...queuedUrls])
             });
 

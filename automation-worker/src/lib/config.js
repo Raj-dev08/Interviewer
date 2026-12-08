@@ -1,4 +1,4 @@
-export const JOB_LIMIT = 1;
+export const JOB_LIMIT = 3;
 export const SKIP_JOBS = 0;
 export const SEARCH_PAGE_SIZE = 25;
 
@@ -18,5 +18,5 @@ export const PEOPLE_POOL_SMALL = 60;        // max candidates collected for smal
 export const PEOPLE_MAX_LOAD_MORE = 8;      // max "Show more results" clicks
 export const PEOPLE_LIST_WAIT = 1800;
 export const PEOPLE_PROFILE_TEXT_LIMIT = 3000;
-export const PEOPLE_CACHE_TTL = 3600;       // seconds the company page state lives in Redis
+export const PEOPLE_CACHE_TTL = 21600;       // seconds the company page state lives in Redis set at 6 hours by default
 export const PEOPLE_MAX_PORTFOLIO_CRAWLS = 10; // total portfolio pages per company

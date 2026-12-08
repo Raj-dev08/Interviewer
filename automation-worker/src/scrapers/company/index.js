@@ -5,11 +5,37 @@ import { log } from "../../lib/logger.js";
 import { saveErrorSnapshot } from "../../lib/errorSnapshot.js";
 import { scrapeLinkedInCompany } from "./linkedin.js";
 import { scrapeExternalCompanyWebsite } from "./website.js";
+import EmailOutreach from "../../models/emailoutreach.model.js";
+import jobModel from "../../models/job.model.js";
 
 export const scrapeCompanyPage = async (page, companyUrl, result) => {
     if (!result || !companyUrl) return result;
     if (!result.data) result.data = {};
 
+    const alreadyExists = await jobModel.findOne({
+        "companyDetails.linkedinUrl": companyUrl
+    }).lean();
+
+    if (alreadyExists) {
+        const existingEmails = await EmailOutreach.find({
+            jobId: alreadyExists._id
+        }).lean();
+
+        return {
+            ...result,
+            website: alreadyExists.companyDetails?.website || null,
+            data: {
+                ...result.data,
+                emails: normalizeEmailEntries(existingEmails.map(({ email, name, purpose, isFounder, angle }) => ({
+                    email,
+                    name,
+                    purpose,
+                    isFounder,
+                    angle
+                })))
+            }
+        };
+    }
     if (!isLinkedInCompanyUrl(companyUrl)) {
         return scrapeExternalCompanyWebsite(page, companyUrl, result);
     }

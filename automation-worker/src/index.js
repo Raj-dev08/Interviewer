@@ -10,6 +10,7 @@ import automationRoutes from "./routes/automation.routes.js";
 import browserRoutes from "./routes/browser.routes.js";
 import userJobRoutes from "./routes/userJob.routes.js"
 import userQualificationRoutes from "./routes/userQualification.routes.js";
+import { getJobsProgress } from "./controllers/jobprogress.controller.js";
 
 
 const app = express();
@@ -33,6 +34,8 @@ app.use("/api/automation/browser", internalAuth, browserRoutes);
 app.use("/api/automation", internalAuth, automationRoutes);
 app.use("/api/job", internalAuth, userJobRoutes)
 app.use("/api/qualification", internalAuth, userQualificationRoutes);
+
+app.get("/api/queue/progress", internalAuth, getJobsProgress)
 
 
 const startServer = async () => {

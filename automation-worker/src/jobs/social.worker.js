@@ -14,46 +14,48 @@ const openContext = async (userId, storageState) => {
 };
 
 const socialWorker = new Worker("social", async (job) => {
-    if (job.name !== "ScrapeSocial") return null;
+    if (job.name === "ScrapeSocial") {
+        const startedAt = Date.now();
+        const { userId, jobId, companyUrl, data, storageState } = job.data;
+        log.start({ jobId: job.id, company: data?.company || null, title: data?.title || null });
 
-    const startedAt = Date.now();
-    const { userId, jobId, companyUrl, data, storageState } = job.data;
-    log.start({ jobId: job.id, company: data?.company || null, title: data?.title || null });
+        if (!isLinkedInCompanyUrl(companyUrl)) {
+            log.done({ jobId: job.id, durationMs: Date.now() - startedAt, scraped: 0, failed: 0 });
+            return { people: [], emails: [] };
+        }
 
-    if (!isLinkedInCompanyUrl(companyUrl)) {
-        log.done({ jobId: job.id, durationMs: Date.now() - startedAt, scraped: 0, failed: 0 });
-        return { people: [], emails: [] };
-    }
+        let handle;
+        let page;
 
-    let handle;
-    let page;
+        try {
+            handle = await openContext(userId, storageState);
+            page = handle.context.pages()[0] || await handle.context.newPage();
 
-    try {
-        handle = await openContext(userId, storageState);
-        page = handle.context.pages()[0] || await handle.context.newPage();
+            const result = await scrapeAssociatedMembers(page, {
+                jobId,
+                companyUrl,
+                data: { ...(data || {}), emails: [] }
+            }, companyUrl);
 
-        const result = await scrapeAssociatedMembers(page, {
-            jobId,
-            companyUrl,
-            data: { ...(data || {}), emails: [] }
-        }, companyUrl);
+            log.done({ jobId: job.id, durationMs: Date.now() - startedAt, scraped: 1, failed: 0 });
+            return {
+                companySize: result?.companySize || null,
+                people: result?.people || [],
+                emails: result?.data?.emails || []
+            };
+        } catch (error) {
+            log.error("socialWorker.process", error, { jobId, url: companyUrl });
+            if (page) await saveErrorSnapshot("socialWorker.process", page, error);
+            log.done({ jobId: job.id, durationMs: Date.now() - startedAt, scraped: 0, failed: 1 });
+            throw error;
+        } finally {
+            await handle?.close().catch(error => {
+                log.error("socialWorker.closeContext", error, { jobId });
+            });
+        }
+    };
 
-        log.done({ jobId: job.id, durationMs: Date.now() - startedAt, scraped: 1, failed: 0 });
-        return {
-            companySize: result?.companySize || null,
-            people: result?.people || [],
-            emails: result?.data?.emails || []
-        };
-    } catch (error) {
-        log.error("socialWorker.process", error, { jobId, url: companyUrl });
-        if (page) await saveErrorSnapshot("socialWorker.process", page, error);
-        log.done({ jobId: job.id, durationMs: Date.now() - startedAt, scraped: 0, failed: 1 });
-        throw error;
-    } finally {
-        await handle?.close().catch(error => {
-            log.error("socialWorker.closeContext", error, { jobId });
-        });
-    }
+
 }, {
     concurrency: 1,
     connection: redis

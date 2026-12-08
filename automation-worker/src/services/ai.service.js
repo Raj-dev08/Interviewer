@@ -1,13 +1,15 @@
 // Runs OpenAI extraction and selection prompts with validation and retries.
 import { openai, AI_MODEL, parseAIJson } from "../lib/ai.js";
+import { askMiniAI } from "../lib/mini.ai.js";
 import { normalizeEmailEntries } from "../lib/emails.js";
-import { normalizeWebsiteUrl, getHostname, normalizePageUrl, isSameWebsiteDomain } from "../lib/urls.js";
+import { normalizeWebsiteUrl, normalizePageUrl } from "../lib/urls.js";
 import * as jobExtraction from "../prompts/jobExtraction.js";
 import * as websiteDiscovery from "../prompts/websiteDiscovery.js";
 import * as linkSelection from "../prompts/linkSelection.js";
 import * as emailExtraction from "../prompts/websiteEmailExtraction.js";
 import * as peopleSelection from "../prompts/peopleSelection.js";
 import * as profileAnalysis from "../prompts/profileAnalysis.js";
+import * as portfolioPick from "../prompts/portfolioPick.js";
 import { log } from "../lib/logger.js";
 
 const defaultRetry = (lastError, previousOutput) => `
@@ -83,13 +85,7 @@ export const extractJobWithAI = async (pageData) => {
 };
 
 export const discoverCompanyWebsite = async (aboutData, companyName) => {
-    const links = aboutData.links.filter(link => {
-        const url = normalizeWebsiteUrl(link.href);
-        if (!url) return false;
-
-        const hostname = getHostname(url);
-        return hostname !== "linkedin.com" && !hostname.endsWith(".linkedin.com");
-    });
+    const links = aboutData.links.filter(link => Boolean(normalizeWebsiteUrl(link.href)));
 
     if (!links.length) return null;
 
@@ -117,7 +113,6 @@ export const selectUsefulWebsiteLinks = async ({
     pageData,
     companyName,
     jobData,
-    rootHostname,
     visitedUrls
 }) => {
     const candidates = [];
@@ -125,7 +120,6 @@ export const selectUsefulWebsiteLinks = async ({
     for (const link of pageData.links || []) {
         const normalizedUrl = normalizePageUrl(link.href);
         if (!normalizedUrl) continue;
-        if (!isSameWebsiteDomain(normalizedUrl, rootHostname)) continue;
         if (visitedUrls.has(normalizedUrl)) continue;
 
         const parsedUrl = new URL(normalizedUrl);
@@ -155,7 +149,6 @@ export const selectUsefulWebsiteLinks = async ({
                 .map(normalizePageUrl)
                 .filter(Boolean)
                 .filter(url => allowedUrls.has(url))
-                .filter(url => isSameWebsiteDomain(url, rootHostname))
                 .filter(url => !visitedUrls.has(url))
         )].slice(0, 5);
     } catch (error) {
@@ -222,18 +215,25 @@ export const selectPeopleWithAI = async ({ candidates, companyName, jobData, lim
     }
 };
 
-export const analyzeProfileWithAI = async ({ person, profile, contact, github, links, websites, jobData, companyName }) => {
-    const user = profileAnalysis.buildUser({ person, profile, contact, github, links, websites, jobData, companyName });
+// Mini AI: returns one URL from `links` ({ url, source }) that is the person's portfolio, or null.
+export const pickPortfolioWithAI = async ({ person, links }) => {
+    if (!links.length) return null;
+
+    const answer = await askMiniAI(portfolioPick.system, portfolioPick.buildUser({ person, links }));
+    const picked = (answer || "").replace(/^["'`<]+|["'`>.,]+$/g, "");
+
+    return links.find(link => link.url === picked)?.url || null; // reject anything the AI made up
+};
+
+export const analyzeProfileWithAI = async ({ person, profile, contact, github, websites, jobData, companyName }) => {
+    const user = profileAnalysis.buildUser({ person, profile, contact, github, websites, jobData, companyName });
 
     try {
         return await askAI({
             system: profileAnalysis.system,
             user,
             validate: profileAnalysis.validate,
-            context: {
-                sourceJson: user,
-                links: [...new Set([...(links || []), ...(websites || []).map(site => site.url)])]
-            },
+            context: { sourceJson: user },
             buildRetry: profileAnalysis.buildRetry,
             maxAttempts: 2,
             where: "aiService.analyzeProfileWithAI"

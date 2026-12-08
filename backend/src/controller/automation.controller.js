@@ -91,3 +91,7 @@ export const getQualificationProfile = (req, res) =>
 
 export const updateQualificationProfile = (req, res) =>
     proxyRequest(req, res, "PATCH", "/api/qualification", req.body);
+
+
+export const getJobsProgress = (req, res) =>
+    proxyRequest(req, res, "GET", "/api/queue/progress");

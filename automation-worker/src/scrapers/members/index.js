@@ -3,19 +3,14 @@ import { PEOPLE_SELECT_LIMIT, PEOPLE_EMAIL_TARGET, PEOPLE_MAX_PORTFOLIO_CRAWLS }
 import { normalizeEmailEntries } from "../../lib/emails.js";
 import { log } from "../../lib/logger.js";
 import { saveErrorSnapshot } from "../../lib/errorSnapshot.js";
-import { selectPeopleWithAI, analyzeProfileWithAI } from "../../services/ai.service.js";
+import { selectPeopleWithAI, pickPortfolioWithAI, analyzeProfileWithAI } from "../../services/ai.service.js";
 import { getCompanySlug, readCounts, collectPeople } from "./list.js";
-import {
-    GITHUB_RE,
-    closeOverlays,
-    scrapeProfile,
-    scrapeContactInfo,
-    collectLinks,
-    checkCanMessage,
-    scrapeExternalPage,
-    crawlPersonalSites
-} from "./profile.js";
+import { closeOverlays, getAllInfo } from "./profile.js";
+import { scrapeExternalPage, toWebsite } from "./external.js";
+import { GITHUB_RE, usernameOf } from "./helpers.js";
 import { loadCache, saveCache } from "./cache.js";
+import SocialOutreach from "../../models/socialoutreach.model.js";
+
 
 const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 const humanDelay = (min = 1800, max = 4000) => sleep(min + Math.random() * (max - min));
@@ -39,7 +34,7 @@ const selectTargetsWithAI = async ({ pool, companyName, jobData, slug }) => {
         return [];
     }
 
-    const poolByIndex = new Map(pool.map(person => [person.index, person]));
+    const poolByIndex = new Map(pool.map(person => [person.index, person])); // to figure out ai isnt creating stuff
     const seenUrls = new Set();
     const selected = [];
 
@@ -60,11 +55,40 @@ const selectTargetsWithAI = async ({ pool, companyName, jobData, slug }) => {
     return selected;
 };
 
+const MIN_EMAIL_CANDIDATES = 1;
+
+// Cached entries from older runs have no github/portfolio, so they default to null.
+const fromCache = (c, person, companyName) => ({
+    platform: c.platform || "linkedin",
+    username: c.username || usernameOf(c.url),
+    name: c.name ?? null,
+    headline: c.headline ?? person.headline ?? null,
+    canMessage: Boolean(c.canMessage),
+    purpose: c.purpose ?? c.category ?? null,
+    isFounder: Boolean(c.isFounder),
+    angle: c.angle ?? null,
+    company: c.company ?? companyName,
+    github: c.github ?? null,
+    portfolio: c.portfolio ?? null,
+    url: c.url,
+    emails: Array.isArray(c.emails) ? c.emails : []
+});
+
+const applyAnalysis = (entry, analysis) => {
+    if (!analysis) return;
+    entry.purpose = analysis.purpose || entry.purpose;
+    entry.angle = analysis.angle || entry.angle;
+    entry.isFounder = analysis.isFounder || entry.isFounder;
+    entry.emails = normalizeEmailEntries([
+        ...entry.emails,
+        ...analysis.emails.map(e => ({ ...e, name: entry.name, company: entry.company, source: "profile" }))
+    ]);
+};
+
 const processOnePerson = async ({ page, person, jobData, companyName, slug, portfolioCrawlBudget, emailPeople }) => {
-    const username = new URL(person.url).pathname.split("/").filter(Boolean).pop() || null;
     const entry = {
         platform: "linkedin",
-        username,
+        username: usernameOf(person.url),
         name: person.name || null,
         headline: person.headline || null,
         canMessage: false,
@@ -72,52 +96,51 @@ const processOnePerson = async ({ page, person, jobData, companyName, slug, port
         isFounder: person.category === "founder",
         angle: person.reason || null,
         company: companyName,
+        github: null,
+        portfolio: null,
         url: person.url,
         emails: []
     };
-    let portfolioUrl = null;
 
     try {
-        const profile = await scrapeProfile(page, person);
-        const contact = await scrapeContactInfo(page, person);
-        entry.canMessage = (await checkCanMessage(page, person)).canMessage;
+        // 1. Profile page (text + links), message check, contact overlay (emails + links).
+        const info = await getAllInfo(page, person);
+        entry.canMessage = info.canMessage;
 
-        const githubUrl = contact.anchors.find(href => GITHUB_RE.test(href)) || null;
-        const github = githubUrl ? await scrapeExternalPage(page, githubUrl) : null;
-
-        const gathered = {
-            profile,
-            contact,
-            github,
-            links: [...new Set([...collectLinks(contact), ...(githubUrl ? [githubUrl] : []), ...(github?.links || [])].filter(Boolean))],
-            websites: []
-        };
-
-        const applyAnalysis = (analysis) => {
-            if (!analysis) return;
-            portfolioUrl = analysis.portfolio || portfolioUrl;
-            entry.purpose = analysis.purpose || entry.purpose;
-            entry.angle = analysis.angle || entry.angle;
-            entry.isFounder = analysis.isFounder || entry.isFounder;
-            entry.emails = normalizeEmailEntries([
-                ...entry.emails,
-                ...(Array.isArray(analysis.emails) ? analysis.emails : []).map(e => ({
-                    ...e,
-                    name: entry.name,
-                    company: companyName,
-                    source: "profile"
-                }))
-            ]);
-        };
-
-        applyAnalysis(await analyzeProfileWithAI({ person, ...gathered, jobData, companyName }));
-
-        if (!entry.emails.length && emailPeople < PEOPLE_EMAIL_TARGET && portfolioCrawlBudget.used < portfolioCrawlBudget.max) {
-            gathered.websites = await crawlPersonalSites({ page, portfolioUrl, links: gathered.links, budget: portfolioCrawlBudget });
-            if (gathered.websites.length) {
-                applyAnalysis(await analyzeProfileWithAI({ person, ...gathered, jobData, companyName }));
+        // 2. GitHub is a raw URL test; the mini AI looks for a portfolio in whatever links are left.
+        entry.github = info.links.find(({ url }) => GITHUB_RE.test(url))?.url || null;
+        entry.portfolio = await pickPortfolioWithAI({
+            person,
+            links: info.links.filter(({ url }) => !GITHUB_RE.test(url))
+        });
+        let github, portfolio;
+        if (info.contact.emails.length < MIN_EMAIL_CANDIDATES && portfolioCrawlBudget.used < portfolioCrawlBudget.max && emailPeople < PEOPLE_EMAIL_TARGET) {
+            if (entry.github && portfolioCrawlBudget.used < portfolioCrawlBudget.max) {
+                portfolioCrawlBudget.used++;
+                github = await scrapeExternalPage(page, entry.github);
             }
+            if (entry.portfolio && portfolioCrawlBudget.used < portfolioCrawlBudget.max) {
+                portfolioCrawlBudget.used++;
+                portfolio = await scrapeExternalPage(page, entry.portfolio);
+            }
+
+
         }
+
+        // 3. Scrape only what we found.
+        const websites = portfolio ? [toWebsite(portfolio)] : [];
+
+
+        // 5. One main AI call (JSON): emails, purpose, founder flag, angle.
+        applyAnalysis(entry, await analyzeProfileWithAI({
+            person,
+            profile: info.profile,
+            contact: info.contact,
+            github: github && toWebsite(github),
+            websites,
+            jobData,
+            companyName
+        }));
     } catch (error) {
         log.error("members.processOnePerson", error, { slug, url: person.url });
         await saveErrorSnapshot("members.processOnePerson", page, error);
@@ -164,6 +187,16 @@ export async function scrapeAssociatedMembers(page, result, linkedinUrl) {
         return true;
     });
 
+    // Find people already stored in MongoDB.
+    const targetUsernames = targets.map(p => usernameOf(p.url)).filter(Boolean);
+
+    const existingPeople = await SocialOutreach.find({
+        platform: "linkedin",
+        username: { $in: targetUsernames }
+    }).select("username").lean();
+
+    const existingUsernames = new Set(existingPeople.map(p => p.username));
+
     const people = [];
     let emailPeople = Object.values(state.done).filter(p => Array.isArray(p?.emails) && p.emails.length).length;
 
@@ -171,24 +204,20 @@ export async function scrapeAssociatedMembers(page, result, linkedinUrl) {
     const portfolioCrawlBudget = { used: 0, max: PEOPLE_MAX_PORTFOLIO_CRAWLS };
 
     for (const person of targets) {
+        const username = usernameOf(person.url);
+
+        // Skip anyone already stored in the database.
+        if (username && existingUsernames.has(username)) continue;
+
         const isExtra = !selectedUrls.has(person.url);
         if (isExtra && emailPeople >= PEOPLE_EMAIL_TARGET) break;
 
+
         if (state.done[person.url]) {
             const c = state.done[person.url];
-            people.push({
-                platform: c.platform || "linkedin",
-                username: c.username || (c.url ? new URL(c.url).pathname.split("/").filter(Boolean).pop() : null),
-                name: c.name ?? null,
-                headline: c.headline ?? person.headline ?? null,
-                canMessage: Boolean(c.canMessage),
-                purpose: c.purpose ?? c.category ?? null,
-                isFounder: Boolean(c.isFounder),
-                angle: c.angle ?? null,
-                company: c.company ?? companyName,
-                url: c.url,
-                emails: Array.isArray(c.emails) ? c.emails : []
-            });
+            if (people.some((p) => p.url === c.url)) continue; // if we later push multi agents running parralel
+
+            people.push(fromCache(c, person, companyName));
             continue;
         }
 
