@@ -23,11 +23,15 @@ const createBottomFirstBatches = (text, batchSize = COMPANY_TEXT_LIMIT) => {
     return batches;
 };
 
-const extractEmailsFromPage = async (pageData, jobData) => {
+const extractEmailsFromPage = async (pageData, jobData, options = {}) => {
+    const {
+        textLimit = COMPANY_TEXT_LIMIT,
+        maxBatches = MAX_WEBSITE_BATCHES
+    } = options;
     const patternEmails = normalizeEmailEntries(
         (pageData.emailCandidates || []).map(email => ({ email, source: "pattern" }))
     );
-    const batches = createBottomFirstBatches(pageData.text).slice(0, MAX_WEBSITE_BATCHES);
+    const batches = createBottomFirstBatches(pageData.text, textLimit).slice(0, maxBatches);
     const aiEmailMap = new Map();
 
     for (let index = 0; index < batches.length; index++) {
@@ -44,7 +48,17 @@ const extractEmailsFromPage = async (pageData, jobData) => {
     return normalizeEmailEntries([...patternEmails, ...aiEmailMap.values()]);
 };
 
-export const scrapeExternalCompanyWebsite = async (page, websiteUrl, result) => {
+export const scrapeExternalCompanyWebsite = async (page, websiteUrl, result, options = {}) => {
+    const {
+        maxPages = MAX_WEBSITE_PAGES,
+        maxDepth = MAX_WEBSITE_DEPTH,
+        textLimit = COMPANY_TEXT_LIMIT,
+        maxBatches = MAX_WEBSITE_BATCHES,
+        pageWait = 1500,
+        timeout = 60000,
+        trackMeta = false
+    } = options;
+
     const website = normalizePageUrl(websiteUrl);
     if (!website || !result) return result;
 
@@ -52,10 +66,12 @@ export const scrapeExternalCompanyWebsite = async (page, websiteUrl, result) => 
     const visitedUrls = new Set();
     const queuedUrls = new Set([website]);
     const emailMap = new Map();
+    const crawledPages = [];
+    const discoveredLinkedInUrls = new Set();
     const queue = [{ url: website, depth: 0 }];
     let pagesVisited = 0;
 
-    while (queue.length > 0 && pagesVisited < MAX_WEBSITE_PAGES) {
+    while (queue.length > 0 && pagesVisited < maxPages) {
         const current = queue.shift();
         const currentUrl = current ? normalizePageUrl(current.url) : null;
         if (!currentUrl || visitedUrls.has(currentUrl)) continue;
@@ -63,10 +79,10 @@ export const scrapeExternalCompanyWebsite = async (page, websiteUrl, result) => 
         visitedUrls.add(currentUrl);
 
         try {
-            await page.goto(currentUrl, { waitUntil: "domcontentloaded", timeout: 60000 });
-            await page.waitForTimeout(1500);
+            await page.goto(currentUrl, { waitUntil: "domcontentloaded", timeout });
+            await page.waitForTimeout(pageWait);
 
-            const pageData = await scrapePageContent(page, currentUrl);
+            const pageData = await scrapePageContent(page, currentUrl, { waitMs: pageWait });
             const resolvedUrl = normalizePageUrl(pageData.url);//will remove the unwanted params better for clean result
             if (!resolvedUrl) throw new Error(`Invalid redirect destination: ${pageData.url}`);
 
@@ -75,11 +91,16 @@ export const scrapeExternalCompanyWebsite = async (page, websiteUrl, result) => 
             visitedUrls.add(resolvedUrl);
             pageData.url = resolvedUrl;
 
-            const extracted = await extractEmailsFromPage(pageData, result.data);
+            for (const link of pageData.links || []) {
+                if (/linkedin\.com\/company\//i.test(link.href)) discoveredLinkedInUrls.add(link.href);
+            }
+
+            const extracted = await extractEmailsFromPage(pageData, result.data, { textLimit, maxBatches });
             for (const entry of extracted) emailMap.set(entry.email, entry);
             pagesVisited++;
+            if (trackMeta) crawledPages.push({ url: resolvedUrl, title: pageData.title, emailsFound: extracted.length });
 
-            if (current.depth >= MAX_WEBSITE_DEPTH || pagesVisited >= MAX_WEBSITE_PAGES) continue;
+            if (current.depth >= maxDepth || pagesVisited >= maxPages) continue;
 
             const nextUrls = await selectUsefulWebsiteLinks({
                 pageData,
@@ -90,7 +111,7 @@ export const scrapeExternalCompanyWebsite = async (page, websiteUrl, result) => 
 
             for (const nextUrl of nextUrls) {
                 if (visitedUrls.has(nextUrl) || queuedUrls.has(nextUrl)) continue;
-                if (queue.length + pagesVisited >= MAX_WEBSITE_PAGES) break;
+                if (queue.length + pagesVisited >= maxPages) break;
                 queuedUrls.add(nextUrl);
                 queue.push({ url: nextUrl, depth: current.depth + 1 });
             }
@@ -102,5 +123,12 @@ export const scrapeExternalCompanyWebsite = async (page, websiteUrl, result) => 
 
     result.website = website;
     result.data.emails = normalizeEmailEntries([...(result.data.emails || []), ...emailMap.values()]);
+    if (trackMeta) {
+        result.crawlMeta = {
+            pagesVisited,
+            crawledPages,
+            discoveredLinkedInUrls: [...discoveredLinkedInUrls]
+        };
+    }
     return result;
 };

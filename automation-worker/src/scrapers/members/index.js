@@ -150,7 +150,8 @@ const processOnePerson = async ({ page, person, jobData, companyName, slug, port
     return entry;
 };
 
-export async function scrapeAssociatedMembers(page, result, linkedinUrl) {
+export async function scrapeAssociatedMembers(page, result, linkedinUrl, options = {}) {
+    const { skipDbLookup = false, extraPeople = [] } = options;
     const slug = getCompanySlug(linkedinUrl);
     const peopleUrl = `https://www.linkedin.com/company/${slug}/people/`;
     const companyName = result.data?.company || slug;
@@ -180,22 +181,38 @@ export async function scrapeAssociatedMembers(page, result, linkedinUrl) {
         .slice(0, PEOPLE_SELECT_LIMIT)
         .map(p => ({ ...p, category: "other", reason: null }));
 
+    // Explicit profile targets (e.g. YC founders) are processed first and never treated as extras.
+    const extraTargets = (Array.isArray(extraPeople) ? extraPeople : [])
+        .filter(p => p && typeof p.url === "string" && /linkedin\.com\/in\//i.test(p.url))
+        .map((p, i) => ({
+            url: p.url,
+            name: p.name || "Unknown",
+            headline: p.headline || null,
+            degree: null,
+            mutuals: null,
+            index: -(i + 1),
+            category: "founder",
+            reason: "Founder"
+        }));
+    const priorityUrls = new Set(extraTargets.map(p => p.url));
+
     const seenTargetUrls = new Set();
-    const targets = [...cachedSelected, ...fallbackTargets].filter(p => {
+    const targets = [...extraTargets, ...cachedSelected, ...fallbackTargets].filter(p => {
         if (!p?.url || seenTargetUrls.has(p.url)) return false;
         seenTargetUrls.add(p.url);
         return true;
     });
 
     // Find people already stored in MongoDB.
-    const targetUsernames = targets.map(p => usernameOf(p.url)).filter(Boolean);
-
-    const existingPeople = await SocialOutreach.find({
-        platform: "linkedin",
-        username: { $in: targetUsernames }
-    }).select("username").lean();
-
-    const existingUsernames = new Set(existingPeople.map(p => p.username));
+    let existingUsernames = new Set();
+    if (!skipDbLookup) {
+        const targetUsernames = targets.map(p => usernameOf(p.url)).filter(Boolean);
+        const existingPeople = await SocialOutreach.find({
+            platform: "linkedin",
+            username: { $in: targetUsernames }
+        }).select("username").lean();
+        existingUsernames = new Set(existingPeople.map(p => p.username));
+    }
 
     const people = [];
     let emailPeople = Object.values(state.done).filter(p => Array.isArray(p?.emails) && p.emails.length).length;
@@ -204,12 +221,17 @@ export async function scrapeAssociatedMembers(page, result, linkedinUrl) {
     const portfolioCrawlBudget = { used: 0, max: PEOPLE_MAX_PORTFOLIO_CRAWLS };
 
     for (const person of targets) {
+        if (page.isClosed()) {
+            log.error("members.pageClosed", { slug, remaining: targets.length - people.length });
+            break;
+        }
+
         const username = usernameOf(person.url);
 
         // Skip anyone already stored in the database.
         if (username && existingUsernames.has(username)) continue;
 
-        const isExtra = !selectedUrls.has(person.url);
+        const isExtra = !selectedUrls.has(person.url) && !priorityUrls.has(person.url);
         if (isExtra && emailPeople >= PEOPLE_EMAIL_TARGET) break;
 
 

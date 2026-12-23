@@ -2,12 +2,12 @@
 import { extractEmailsFromText, normalizeEmails } from "../lib/emails.js";
 import { WEBSITE_PAGE_WAIT } from "../lib/config.js";
 
-export const scrapePageContent = async (page, url = null) => {
+export const scrapePageContent = async (page, url = null, { waitMs = WEBSITE_PAGE_WAIT } = {}) => {
     await page.evaluate(() => {
         window.scrollTo(0, document.body.scrollHeight);
     }).catch(() => {});
 
-    await page.waitForTimeout(WEBSITE_PAGE_WAIT);
+    await page.waitForTimeout(waitMs);
 
     const pageData = await page.evaluate(() => {
         const links = [...document.querySelectorAll("a[href]")]

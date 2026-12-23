@@ -1,11 +1,15 @@
 // BullMQ worker that scrapes LinkedIn company members and contact info and returns data without persisting.
 import { Worker } from "bullmq";
+import { connectDB } from "../lib/db.js";
 import { redis } from "../lib/redis.js";
 import { launchProfile, launchEphemeralContext } from "../lib/linkedinBrowser.js";
 import { isLinkedInCompanyUrl } from "../lib/urls.js";
 import { log } from "../lib/logger.js";
 import { saveErrorSnapshot } from "../lib/errorSnapshot.js";
+import { withRetry } from "../lib/retry.js";
 import { scrapeAssociatedMembers } from "../scrapers/members/index.js";
+
+await connectDB();
 
 const openContext = async (userId, storageState) => {
     if (storageState) return launchEphemeralContext(storageState, { width: 1366, height: 900 });
@@ -16,7 +20,7 @@ const openContext = async (userId, storageState) => {
 const socialWorker = new Worker("social", async (job) => {
     if (job.name === "ScrapeSocial") {
         const startedAt = Date.now();
-        const { userId, jobId, companyUrl, data, storageState } = job.data;
+        const { userId, jobId, companyUrl, data, storageState, skipDbLookup = false, extraPeople = [] } = job.data;
         log.start({ jobId: job.id, company: data?.company || null, title: data?.title || null });
 
         if (!isLinkedInCompanyUrl(companyUrl)) {
@@ -28,14 +32,24 @@ const socialWorker = new Worker("social", async (job) => {
         let page;
 
         try {
-            handle = await openContext(userId, storageState);
-            page = handle.context.pages()[0] || await handle.context.newPage();
+            // Each attempt gets a fresh browser context so a dead page/browser can recover.
+            const runAttempt = async () => {
+                await handle?.close().catch(() => { });
+                handle = await openContext(userId, storageState);
+                page = handle.context.pages()[0] || await handle.context.newPage();
 
-            const result = await scrapeAssociatedMembers(page, {
-                jobId,
-                companyUrl,
-                data: { ...(data || {}), emails: [] }
-            }, companyUrl);
+                return scrapeAssociatedMembers(page, {
+                    jobId,
+                    companyUrl,
+                    data: { ...(data || {}), emails: [] }
+                }, companyUrl, { skipDbLookup, extraPeople });
+            };
+
+            const result = await withRetry(runAttempt, {
+                attempts: 3,
+                delayMs: 3000,
+                label: "socialWorker.process"
+            });
 
             log.done({ jobId: job.id, durationMs: Date.now() - startedAt, scraped: 1, failed: 0 });
             return {

@@ -64,9 +64,20 @@ export const checkCanMessage = async (page, person) => {
         if (label.includes(firstName)) { target = buttons.nth(i); break; }
     }
 
-    await target.click({ timeout: 5000, noWaitAfter: true }).catch((error) => {
-        log.error("members.checkCanMessage", error, { url: person.url });
-    });
+    // LinkedIn re-renders buttons constantly, so the first click can stall on "stable" - retry once with force.
+    let clicked = false;
+    for (let attempt = 0; attempt < 2 && !clicked; attempt++) {
+        clicked = await target.click({ timeout: 5000, noWaitAfter: true, force: attempt > 0 })
+            .then(() => true)
+            .catch((error) => {
+                log.warn("members.checkCanMessage.click", { attempt: attempt + 1, error: error.message, url: person.url });
+                return false;
+            });
+        if (!clicked) await page.waitForTimeout(1000);
+    }
+
+    if (!clicked) return { canMessage: false, reason: "click_failed" };
+
     await page.waitForTimeout(1500);
 
     let blocked = false;

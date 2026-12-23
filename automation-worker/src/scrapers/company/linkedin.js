@@ -6,23 +6,24 @@ import { scrapePageContent } from "../pageScraper.js";
 import { log } from "../../lib/logger.js";
 import { saveErrorSnapshot } from "../../lib/errorSnapshot.js";
 
-export const scrapeLinkedInCompany = async (page, companyUrl, companyName) => {
+export const scrapeLinkedInCompany = async (page, companyUrl, companyName, options = {}) => {
+    const { timeout = 60000, includeAboutDetails = false } = options;
     const baseUrl = normalizeLinkedInCompanyUrl(companyUrl);
     const aboutUrl = getLinkedInAboutUrl(companyUrl);
 
     if (!baseUrl || !aboutUrl) {
         log.error("company.scrapeLinkedInCompany", new Error("Invalid LinkedIn company URL"), { url: companyUrl });
-        return { emails: [], website: null };
+        return includeAboutDetails ? { emails: [], website: null, aboutDetails: null } : { emails: [], website: null };
     }
 
-    await page.goto(baseUrl, { waitUntil: "domcontentloaded", timeout: 60000 });
+    await page.goto(baseUrl, { waitUntil: "domcontentloaded", timeout });
     await page.waitForTimeout(2000);
 
     const companyPage = await scrapePageContent(page, baseUrl);
     let aboutData = null;
 
     try {
-        await page.goto(aboutUrl, { waitUntil: "domcontentloaded", timeout: 60000 });
+        await page.goto(aboutUrl, { waitUntil: "domcontentloaded", timeout });
         await page.waitForTimeout(2000);
 
         aboutData = await scrapePageContent(page, aboutUrl);
@@ -38,5 +39,13 @@ export const scrapeLinkedInCompany = async (page, companyUrl, companyName) => {
     ]);
 
     const website = aboutData ? await discoverCompanyWebsite(aboutData, companyName) : null;
-    return { emails, website };
+    if (!includeAboutDetails) return { emails, website };
+
+    return {
+        emails,
+        website,
+        aboutDetails: aboutData
+            ? { url: aboutData.url, title: aboutData.title, text: aboutData.text?.slice(0, 4000) || null }
+            : null
+    };
 };

@@ -4,11 +4,15 @@ import mongoose from "mongoose";
 import UserJob from "../models/userJob.model.js";
 import Job from "../models/job.model.js";
 import { jobQueue } from "../lib/job.queue.js";
+import { Queue } from "bullmq";
+import { redis } from "../lib/redis.js";
 import { log } from "../lib/logger.js";
 import fs from "fs";
 import path from "path";
 
 const PROFILES_BASE = path.resolve(process.cwd(), "browser-profiles");
+
+const discoveryQueue = new Queue("discovery", { connection: redis });
 
 const getProfileDir = (userId) =>
     path.join(PROFILES_BASE, `user_${String(userId)}`);
@@ -93,17 +97,23 @@ export const scrapeJobs = async (req, res) => {
             return res.status(401).json({ success: false, message: "Unautorized"})
         }
 
+        // LinkedIn job queue paused for isolated YC + free discovery testing:
         const profilePath = getProfileDir(userId);
-
         if (!fs.existsSync(profilePath)) {
             return res.status(404).json({ success: false, message: "Chrome profile not found. Please connect LinkedIn first."});
         }
+        await jobQueue.add("ScrapeJobs", { userId });
 
-        await jobQueue.add("ScrapeJobs", {
-            userId
-        })
-        
-        return res.status(200).json({ success: true, message: "Job scraping queued Successfully"})
+        const queued = await discoveryQueue.add("DiscoverAll", { userId: String(userId) }, {
+            attempts: 2,
+            backoff: { type: "exponential", delay: 15000 }
+        });
+
+        return res.status(200).json({
+            success: true,
+            message: "Discovery job scraping queued Successfully",
+            jobId: queued.id
+        });
     } catch (error) {
         log.error("userJobController.scrapeJobs", error, { userId: req.authenticatedUserId });
 

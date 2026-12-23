@@ -5,7 +5,8 @@ import {
   launchProfile,
   profileExists,
   checkLinkedInLogin,
-  waitForLoginState
+  waitForLoginState,
+  saveStorageState
 } from "../lib/linkedinBrowser.js";
 
 /*
@@ -88,6 +89,8 @@ const finalizeLogin = (userId, session) => {
     session.finalizing = (async () => {
       // let LinkedIn finish setting cookies after the redirect
       await new Promise((resolve) => setTimeout(resolve, 1500));
+      const storageState = await session.context.storageState().catch(() => null);
+      if (storageState) saveStorageState(userId, storageState);
       await closeSession(userId);
       await updateBrowserStatus(userId, "connected", {
         "browserSession.userConfirmedLogin": true,

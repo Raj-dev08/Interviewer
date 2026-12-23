@@ -122,12 +122,17 @@ const loadMore = async (page) => {
     await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
     await page.waitForTimeout(600);
 
-    const button = page.locator('button:has-text("Show more results")').first();
-    if (!(await button.count()) || !(await button.isVisible().catch(() => false))) return false;
+    const button = page.getByRole("button", {
+        name: "Show more results",
+        exact: true
+    }).first();
+
+    if (!(await button.isVisible().catch(() => false))) return false;
 
     await button.scrollIntoViewIfNeeded().catch(() => { });
     await button.click();
     await page.waitForTimeout(PEOPLE_LIST_WAIT);
+
     return true;
 };
 

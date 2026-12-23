@@ -1,30 +1,37 @@
 import { Queue } from "bullmq";
 import { redis } from "../lib/redis.js";
 
-const jobQueue = new Queue("job", { connection: redis });
+const queues = [
+    { queue: new Queue("job", { connection: redis }), label: "job" },
+    { queue: new Queue("discovery", { connection: redis }), label: "discovery" }
+];
+
+const states = [
+    "waiting",
+    "active",
+    "completed",
+    "failed",
+    "delayed",
+    "paused",
+    "waiting-children"
+];
 
 export const getJobsProgress = async (req, res) => {
     try {
         const userId = req.headers["x-user-id"];
-        const jobs = await jobQueue.getJobs([
-            "waiting",
-            "active",
-            "completed",
-            "failed",
-            "delayed",
-            "paused",
-            "waiting-children"
-        ]);
 
-
-
-        const userJobs = jobs.filter(
-            job => job.data?.userId?.toString() === userId
+        const perQueue = await Promise.all(
+            queues.map(async ({ queue, label }) =>
+                (await queue.getJobs(states))
+                    .filter(job => job.data?.userId?.toString() === userId)
+                    .map(job => ({ job, label }))
+            )
         );
 
         const formattedJobs = await Promise.all(
-            userJobs.map(async (job) => ({
-                id: job.id,
+            perQueue.flat().map(async ({ job, label }) => ({
+                id: `${label}:${job.id}`,
+                queue: label,
                 name: job.name,
                 state: await job.getState(),
                 progress: job.progress,
@@ -35,8 +42,6 @@ export const getJobsProgress = async (req, res) => {
                 finishedAt: job.finishedOn || null
             }))
         );
-
-
 
         return res.json({
             total: formattedJobs.length,

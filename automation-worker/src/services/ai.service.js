@@ -10,6 +10,7 @@ import * as emailExtraction from "../prompts/websiteEmailExtraction.js";
 import * as peopleSelection from "../prompts/peopleSelection.js";
 import * as profileAnalysis from "../prompts/profileAnalysis.js";
 import * as portfolioPick from "../prompts/portfolioPick.js";
+import * as ycLinks from "../prompts/ycLinks.js";
 import { log } from "../lib/logger.js";
 
 const defaultRetry = (lastError, previousOutput) => `
@@ -193,6 +194,55 @@ export const extractWebsiteEmailsWithAI = async ({
             batch: batchNumber
         });
         return [];
+    }
+};
+
+// Picks website / LinkedIn company / founder profile URLs from a YC company page's link list.
+export const selectYCCompanyLinks = async ({ pageData, companyName }) => {
+    const seen = new Set();
+    const candidates = [];
+
+    for (const link of pageData.links || []) {
+        const href = typeof link?.href === "string" ? link.href : null;
+        if (!href || seen.has(href)) continue;
+        seen.add(href);
+        candidates.push({ text: (link.text || "").slice(0, 120), href });
+        if (candidates.length >= 150) break;
+    }
+
+    if (!candidates.length) return null;
+
+    const allowed = new Map();
+    for (const candidate of candidates) {
+        const normalized = normalizeWebsiteUrl(candidate.href);
+        if (normalized && !allowed.has(normalized)) allowed.set(normalized, candidate.href);
+    }
+
+    try {
+        const parsed = await askAI({
+            system: ycLinks.system,
+            user: ycLinks.buildUser({ pageData, companyName, candidates }),
+            maxAttempts: 1,
+            where: "aiService.selectYCCompanyLinks"
+        });
+
+        const resolve = (value) => {
+            if (typeof value !== "string") return null;
+            return allowed.get(normalizeWebsiteUrl(value)) || null;
+        };
+
+        return {
+            website: resolve(parsed.website),
+            linkedinCompany: resolve(parsed.linkedinCompany),
+            founders: [...new Set(
+                (Array.isArray(parsed.founders) ? parsed.founders : [])
+                    .map(resolve)
+                    .filter(url => url && /linkedin\.com\/in\//i.test(url))
+            )]
+        };
+    } catch (error) {
+        log.error("aiService.selectYCCompanyLinks", error, { company: companyName, url: pageData.url });
+        return null;
     }
 };
 

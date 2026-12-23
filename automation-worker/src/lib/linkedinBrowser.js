@@ -11,6 +11,28 @@ export const profileDir = (userId) =>
 
 export const profileExists = (userId) => fs.existsSync(profileDir(userId));
 
+// Snapshot of the LinkedIn session so parallel workers can use launchEphemeralContext
+// without locking the persistent profile dir.
+const STORAGE_STATE_FILE = "storage-state.json";
+
+export const saveStorageState = (userId, state) => {
+    try {
+        fs.writeFileSync(path.join(profileDir(userId), STORAGE_STATE_FILE), JSON.stringify(state));
+    } catch (error) {
+        log.error("linkedinBrowser.saveStorageState", error, { userId });
+    }
+};
+
+export const loadStorageState = (userId) => {
+    try {
+        const file = path.join(profileDir(userId), STORAGE_STATE_FILE);
+        return fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) : null;
+    } catch (error) {
+        log.error("linkedinBrowser.loadStorageState", error, { userId });
+        return null;
+    }
+};
+
 export const launchProfile = (userId, viewport = { width: 1280, height: 800 }) => {
     const dir = profileDir(userId);
     fs.mkdirSync(dir, { recursive: true });
@@ -24,13 +46,13 @@ export const launchProfile = (userId, viewport = { width: 1280, height: 800 }) =
 };
 
 // Launches an isolated browser context from exported session state so parallel workers never lock the same profile dir.
-export const launchEphemeralContext = async (storageState, viewport = { width: 1366, height: 900 }) => {
+export const launchEphemeralContext = async (storageState, viewport = { width: 1366, height: 900 }, { headless = false } = {}) => {
     const browser = await chromium.launch({
-        headless: false,
+        headless,
         args: ["--disable-blink-features=AutomationControlled"],
         ignoreDefaultArgs: ["--enable-automation"]
     });
-    const context = await browser.newContext({ viewport, storageState });
+    const context = await browser.newContext(storageState ? { viewport, storageState } : { viewport });
     return {
         context,
         close: async () => {

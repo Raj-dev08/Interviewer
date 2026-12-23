@@ -7,7 +7,7 @@ import UserAutomation from "../models/userAutomationData.js";
 import Job from "../models/job.model.js";
 import EmailOutreach from "../models/emailoutreach.model.js";
 import SocialOutreach from "../models/socialoutreach.model.js";
-import { launchProfile, profileExists, waitForLoginState } from "../lib/linkedinBrowser.js";
+import { launchProfile, profileExists, waitForLoginState, saveStorageState } from "../lib/linkedinBrowser.js";
 import { JOB_LIMIT, SKIP_JOBS } from "../lib/config.js";
 import { buildSearchUrl } from "../lib/searchUrl.js";
 import { markSessionInvalid } from "../lib/session.js";
@@ -246,6 +246,10 @@ const scrapeJobs = async (userId, searchUrl, job) => {
 
     let page;
 
+    const results = [];
+    const skippedJobs = [];
+    const failedJobs = [];
+
     try {
         page = context.pages()[0] || await context.newPage();
 
@@ -265,24 +269,21 @@ const scrapeJobs = async (userId, searchUrl, job) => {
         await page.waitForTimeout(3000);
 
         const storageState = await context.storageState();
+        saveStorageState(userId, storageState);
 
         // Discover job IDs first.
         const jobIds = await findJobIds(page, JOB_LIMIT, SKIP_JOBS, searchUrl);
 
         if (!jobIds.length) throw new Error("No jobs found in LinkedIn search results.");
 
-        const results = [];
-        const skippedJobs = [];
-        const failedJobs = [];
-
-        /*
-         * Each job has 3 tracked units:
-         * 1. Job extraction
-         * 2. Company scraping
-         * 3. Social / people discovery
-         *
-         * One additional unit is reserved for database persistence.
-         */
+        // Process each discovered job.
+        //
+        // Each job has 3 tracked units:
+        // 1. Job extraction
+        // 2. Company scraping
+        // 3. Social / people discovery
+        //
+        // One additional unit is reserved for database persistence.
         const UNITS_PER_JOB = 3;
         const totalUnits = jobIds.length * UNITS_PER_JOB + 1;
         let completedUnits = 0;
@@ -346,8 +347,13 @@ const scrapeJobs = async (userId, searchUrl, job) => {
                     continue;
                 }
 
-                // Step 1: Extract job details.
+                // Step 1: Extract job details (scrapeJob returns null on failure, so retry inline).
                 let result = await scrapeJob(page, jobUrl);
+                for (let retry = 1; !result && retry <= 2; retry++) {
+                    log.warn("jobWorker.scrapeJob.retry", { jobId, attempt: retry });
+                    await page.waitForTimeout(2000).catch(() => { });
+                    result = await scrapeJob(page, jobUrl);
+                }
 
                 if (!result) {
                     failedJobs.push({ jobId, jobUrl, stage: "job-extraction" });
@@ -436,6 +442,16 @@ const scrapeJobs = async (userId, searchUrl, job) => {
         log.error("jobWorker.scrapeJobs", error, { jobId: job.id, url: page?.url?.() || searchUrl });
 
         if (page) await saveErrorSnapshot("jobWorker.scrapeJobs", page, error);
+
+        // Save whatever finished scraping so a BullMQ retry doesn't lose it.
+        if (results.length) {
+            try {
+                await persistResults(results);
+                log.info("jobWorker.partialPersist", { jobId: job.id, saved: results.length });
+            } catch (persistError) {
+                log.error("jobWorker.persistResults.partial", persistError, { jobId: job.id });
+            }
+        }
 
         throw error;
 
