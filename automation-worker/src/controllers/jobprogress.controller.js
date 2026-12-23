@@ -3,7 +3,8 @@ import { redis } from "../lib/redis.js";
 
 const queues = [
     { queue: new Queue("job", { connection: redis }), label: "job" },
-    { queue: new Queue("discovery", { connection: redis }), label: "discovery" }
+    { queue: new Queue("discovery", { connection: redis }), label: "discovery" },
+    { queue: new Queue("agent", { connection: redis }), label: "agent" }
 ];
 
 const states = [

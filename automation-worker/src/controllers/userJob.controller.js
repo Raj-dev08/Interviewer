@@ -4,6 +4,7 @@ import mongoose from "mongoose";
 import UserJob from "../models/userJob.model.js";
 import Job from "../models/job.model.js";
 import { jobQueue } from "../lib/job.queue.js";
+import { agentQueue } from "../lib/agent.queue.js";
 import { Queue } from "bullmq";
 import { redis } from "../lib/redis.js";
 import { log } from "../lib/logger.js";
@@ -108,6 +109,8 @@ export const scrapeJobs = async (req, res) => {
             attempts: 2,
             backoff: { type: "exponential", delay: 15000 }
         });
+
+        await agentQueue.add("ScrapeFreeJobs", { userId: String(userId) });
 
         return res.status(200).json({
             success: true,
